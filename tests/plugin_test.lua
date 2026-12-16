@@ -7,6 +7,8 @@ package.path = root .. "/lua/?.lua;" .. package.path
 local NIL = coroutine.create(function() end)
 -- The stubbed JSON decoder answers from these tables, so fixtures stay Lua.
 local decoded
+local registered
+local state
 local documents = {
   ['{"key":"gsk_new"}'] = { key = "gsk_new" },
   ['{"event":"maki.error","code":"STATE_LOCKED"}'] = { event = "maki.error", code = "STATE_LOCKED" },
@@ -23,27 +25,61 @@ local stored
 local written
 
 maki = {
-  async = { sleep = function() (table.remove(events, 1) or function() end)() end },
-  env = { state_dir = function() return "/state" end },
-  fn = { jobstart = function(argv, opts) started = { argv = argv, opts = opts }; return 7 end },
+  async = {
+    sleep = function()
+      (table.remove(events, 1) or function() end)()
+    end,
+  },
+  env = {
+    state_dir = function()
+      return "/state"
+    end,
+  },
+  fn = {
+    jobstart = function(argv, opts)
+      started = { argv = argv, opts = opts }
+      return 7
+    end,
+  },
   fs = {
-    joinpath = function(...) return table.concat({ ... }, "/") end,
-    dirname = function(path) return (path:match("^(.*)/[^/]*")) end,
+    joinpath = function(...)
+      return table.concat({ ... }, "/")
+    end,
+    dirname = function(path)
+      return (path:match("^(.*)/[^/]*"))
+    end,
     read = function(path)
       assert(path == "/state/plugins/gemini-app/state.json", path)
       return state and "{}" or nil, state and nil or "no state file"
     end,
-    write = function(_, text) written = text end,
-    rm = function() return true end,
+    write = function(_, text)
+      written = text
+    end,
+    rm = function()
+      return true
+    end,
   },
-  json = { decode = function(text) return documents[text] or decoded end },
+  json = {
+    decode = function(text)
+      return documents[text] or decoded
+    end,
+  },
   log = { warn = function() end },
   provider = {
-    register = function(spec) registered = spec end,
-    http_error = function(res) return res end,
+    register = function(spec)
+      registered = spec
+    end,
+    http_error = function(res)
+      return res
+    end,
     auth = {
-      get = function() return stored end,
-      set = function(_, creds) stored = creds; return true end,
+      get = function()
+        return stored
+      end,
+      set = function(_, creds)
+        stored = creds
+        return true
+      end,
     },
   },
 }
@@ -74,7 +110,10 @@ assert(usage, err)
 assert(usage.plan == "pro")
 local limits = usage.limits
 assert(#limits == 3, "expected 3 limits, got " .. #limits)
-assert(limits[1].label == "Neon weekly" and limits[1].percentage == 0 and limits[1].reset_at == 1797811200000, limits[1].reset_at)
+assert(
+  limits[1].label == "Neon weekly" and limits[1].percentage == 0 and limits[1].reset_at == 1797811200000,
+  limits[1].reset_at
+)
 assert(limits[2].percentage == 12 and limits[2].reset_at == nil and limits[2].detail == nil)
 assert(limits[3].label == "Usage" and limits[3].percentage == 51)
 
@@ -104,16 +143,24 @@ assert(registered.map_error(ctx, 400, "NO_AVAILABLE_ACCOUNTS") == nil)
 local printed = {}
 local login_ctx = {
   slug = "gemini-app",
-  print = function(text) printed[#printed + 1] = text end,
+  print = function(text)
+    printed[#printed + 1] = text
+  end,
   open_url = function() end,
-  prompt = function() return "" end,
+  prompt = function()
+    return ""
+  end,
 }
 local function gateway(text)
-  return function() started.opts.on_stdout(7, text) end
+  return function()
+    started.opts.on_stdout(7, text)
+  end
 end
 local function exits(code, text)
   return function()
-    if text then started.opts.on_stderr(7, text) end
+    if text then
+      started.opts.on_stderr(7, text)
+    end
     started.opts.on_exit(7, code)
   end
 end
@@ -140,7 +187,9 @@ events = {
   gateway('{"event":"login.done","accounts":[{"id":"a1","label":"me@example.com"}]}'),
   exits(0),
 }
-login_ctx.prompt = function() return "http://localhost:18765/?code=1&state=s" end
+login_ctx.prompt = function()
+  return "http://localhost:18765/?code=1&state=s"
+end
 registered.login(login_ctx)
 assert(written == "http://localhost:18765/?code=1&state=s\n", written)
 assert(stored and stored.key == "gsk_new", "key not stored")

@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck shell=dash
 # Re-copies the gateway runtime from a gemini-app2api checkout into vendor/.
 # Usage: tools/vendor.sh /path/to/gemini-app2api
 set -eu

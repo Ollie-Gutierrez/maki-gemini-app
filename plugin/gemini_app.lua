@@ -47,7 +47,7 @@ local function value_of(value)
 end
 
 local function package_root()
-  local source = (debug.info and debug.info(1, "s")) or debug.getinfo(1, "S").source
+  local source = (debug.info and debug.info(1, "s")) or debug.getinfo(1, "S").source -- luacheck: ignore
   source = source:match('^%[string "(.-)"%]$') or source:gsub("^[=@]", "")
   return maki.fs.dirname(maki.fs.dirname(source))
 end
@@ -118,9 +118,10 @@ local function report(job, err)
     return line ~= "" and maki.json.decode(line) or true
   end
   local data = maki.json.decode(job.errs[#job.errs] or "")
-  return nil, (type(data) == "table" and type(data.code) == "string" and data.code)
-    or (line ~= "" and line)
-    or ("the command exited with code " .. tostring(job.exit_code))
+  return nil,
+    (type(data) == "table" and type(data.code) == "string" and data.code)
+      or (line ~= "" and line)
+      or ("the command exited with code " .. tostring(job.exit_code))
 end
 
 -- Runs a command to the end.
@@ -133,12 +134,14 @@ local ready = false
 local failure
 local gateway_job
 local stopping
+-- Another maki owns the gateway; its instance serves this one on the same port.
+local shared
 
 local function start_gateway()
-  if gateway_job then
+  if gateway_job or shared then
     return
   end
-  ready, failure, stopping = false, nil, false
+  ready, failure, stopping, shared = false, nil, false, false
   local id, err = spawn({ "start" }, {
     on_stdout = function(_, line)
       if line:find("gateway.started", 1, true) then
@@ -147,13 +150,19 @@ local function start_gateway()
     end,
     on_stderr = function(_, line)
       local ok, data = pcall(maki.json.decode, line)
-      failure = (ok and type(data) == "table" and type(data.code) == "string" and data.code) or line
+      local code = ok and type(data) == "table" and type(data.code) == "string" and data.code
+      if code == "STATE_IN_USE" then
+        -- Same data dir, same key: the first maki's gateway serves this one too.
+        shared = true
+        ready = true
+      end
+      failure = failure or (not shared and (code or line))
       maki.log.warn("maki-gemini-app: gateway: " .. line)
     end,
     on_exit = function(_, code)
       gateway_job = nil
-      ready = false
-      if not stopping then
+      if not stopping and not shared then
+        ready = false
         failure = failure or ("the gateway exited with code " .. tostring(code))
       end
     end,
@@ -217,7 +226,7 @@ end
 
 -- The gateway keeps each account's rolling quota in its state file, and
 -- refreshes it while it runs.
-local function fetch_usage(ctx)
+local function fetch_usage(_ctx)
   local state, err = read_state()
   if not state then
     return nil, err
@@ -258,7 +267,9 @@ local function signed_in(ctx, creds, accounts)
     error("cannot store the Gemini App key: " .. tostring(set_err))
   end
   start_gateway()
-  ctx.print(("Signed in to Gemini as %s. Pick a model with /model."):format(table.concat(account_names(accounts), ", ")))
+  ctx.print(
+    ("Signed in to Gemini as %s. Pick a model with /model."):format(table.concat(account_names(accounts), ", "))
+  )
 end
 
 local function login(ctx)
@@ -281,7 +292,9 @@ local function login(ctx)
 
   local known = account_names(list((read_state() or {}).accounts))
   if creds.key and #known > 0 then
-    ctx.print(("Already signed in as %s. Finishing another sign-in adds that account.\n"):format(table.concat(known, ", ")))
+    ctx.print(
+      ("Already signed in as %s. Finishing another sign-in adds that account.\n"):format(table.concat(known, ", "))
+    )
   end
 
   -- maki cannot write to a job's stdin, so a pasted redirect URL goes through a file.

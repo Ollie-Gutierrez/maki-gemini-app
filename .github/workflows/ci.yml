@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: stylua
+        run: nix develop -c stylua --check plugin/ lua/ tests/
+      - name: luacheck
+        run: nix develop -c luacheck plugin/ lua/ tests/
+      - name: biome
+        run: nix develop -c biome check node/
+      - name: shellcheck
+        run: nix develop -c shellcheck tools/vendor.sh
+      - name: nixfmt
+        run: nix develop -c nixfmt --check flake.nix
+      - name: actionlint
+        run: nix develop -c actionlint
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: plugin tests
+        run: nix develop -c lua tests/plugin_test.lua
+      - name: gateway script parses
+        run: nix develop -c node --check node/gateway.mjs
