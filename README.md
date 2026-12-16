@@ -82,12 +82,8 @@ tools/vendor.sh /path/to/gemini-app2api
 
 ## Credits
 
-The gateway under `vendor/` is [gemini-app2api](https://github.com/ShawTim/gemini-app2api) by ShawTim, carried unmodified under its MIT licence. Thanks to ShawTim for the protocol work this package depends on.
+The gateway under `vendor/` is [gemini-app2api](https://github.com/ShawTim/gemini-app2api). Thanks to ShawTim for the protocol work this package depends on.
 
 ## Disclaimer
 
 Unofficial interoperability software. Not affiliated with or endorsed by Google. Sign in only with an account you are authorized to use.
-
-## License
-
-[MIT](LICENSE). The vendored gateway in `vendor/` remains [MIT-licensed](vendor/LICENSE) by its own authors.
