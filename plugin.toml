@@ -1,0 +1,12 @@
+min_maki_version = "0.7.0"
+providers = ["gemini-app"]
+
+# net reaches the gateway on loopback. run starts the gateway with node.
+# fs_read locates the state directory and reads the gateway's quota from it.
+# fs_write hands a pasted sign-in redirect to the gateway job.
+[permissions]
+net = true
+fs_read = true
+fs_write = true
+run = true
+net_hosts = ["127.0.0.1"]
