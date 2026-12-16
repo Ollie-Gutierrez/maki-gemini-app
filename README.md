@@ -82,7 +82,7 @@ tools/vendor.sh /path/to/gemini-app2api
 
 ## Credits
 
-Everything that speaks to Google is [ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api) by ShawTim: the code under `vendor/` is that project's, unmodified (its MIT `LICENSE` ships alongside it, and `vendor/UPSTREAM` records the exact commit). "Vendor" is the standard name for third-party code carried in a tree rather than fetched at install time — it is a statement of where the code lives, not a claim to it. This package itself is only the maki provider in `plugin/`, the launcher in `node/gateway.mjs`, and the packaging around them.
+The gateway under `vendor/` is [gemini-app2api](https://github.com/ShawTim/gemini-app2api) by ShawTim, carried unmodified under its MIT licence. Thanks to ShawTim for the protocol work this package depends on.
 
 ## Disclaimer
 
