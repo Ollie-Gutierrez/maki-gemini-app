@@ -19,10 +19,10 @@ local NO_ACCOUNTS = "NO_AVAILABLE_ACCOUNTS"
 -- a retry in maki only stalls the turn.
 local NOT_RETRYABLE = 400
 local START_WAIT_ROUNDS = 50
+-- How long to wait for the sign-in URL, in polls, and for any command to end.
 local URL_WAIT_ROUNDS = 100
 local POLL_MS = 100
 local WAIT_MS = 600000
-local TAIL = 1024
 local MODELS = {
   { prefixes = { "gemini-neon" }, tier = "strong", context_window = 512000 },
   { prefixes = { "gemini-carbon" }, tier = "strong", context_window = 512000 },
@@ -47,7 +47,7 @@ local function value_of(value)
 end
 
 local function package_root()
-  local source = debug.info(1, "s")
+  local source = (debug.info and debug.info(1, "s")) or debug.getinfo(1, "S").source
   source = source:match('^%[string "(.-)"%]$') or source:gsub("^[=@]", "")
   return maki.fs.dirname(maki.fs.dirname(source))
 end
@@ -56,14 +56,10 @@ local function data_dir()
   return maki.fs.joinpath(maki.env.state_dir(), "plugins", "gemini-app")
 end
 
-local function last_line(text)
-  return (text or ""):match("([^\n]*)\n*$") or ""
-end
-
--- Starts a gateway script command and returns its job, or nil with the reason.
-local function start(args, handlers)
-  local opts = { scope = "plugin", env = { GATEWAY_DATA_DIR = data_dir() }, tail = TAIL }
-  for name, value in pairs(handlers or {}) do
+-- Starts a gateway script command, or returns nil with the reason.
+local function spawn(args, handlers)
+  local opts = { scope = "plugin", env = { GATEWAY_DATA_DIR = data_dir() } }
+  for name, value in pairs(handlers) do
     opts[name] = value
   end
   local id, err = maki.fn.jobstart({ "node", maki.fs.joinpath(package_root(), SCRIPT), table.unpack(args) }, opts)
@@ -73,26 +69,64 @@ local function start(args, handlers)
   return id
 end
 
+-- Starts a command that ends by itself and collects what it prints. A job
+-- that has exited leaves maki's store, so its result is kept here as it
+-- arrives rather than fetched afterwards.
+local function launch(args, on_stdout)
+  local job = { out = {}, errs = {} }
+  local id, err = spawn(args, {
+    on_stdout = function(_, line)
+      job.out[#job.out + 1] = line
+      if on_stdout then
+        on_stdout(line)
+      end
+    end,
+    on_stderr = function(_, line)
+      job.errs[#job.errs + 1] = line
+      maki.log.warn("maki-gemini-app: gateway: " .. line)
+    end,
+    on_exit = function(_, code)
+      job.exit_code = code
+    end,
+  })
+  if not id then
+    return nil, err
+  end
+  function job:wait()
+    for _ = 1, math.floor(WAIT_MS / POLL_MS) do
+      if self.exit_code then
+        break
+      end
+      maki.async.sleep(POLL_MS)
+    end
+    return self
+  end
+  return job
+end
+
 -- A command reports its outcome as a JSON line, printed last: a table, true
 -- for a command with nothing to pass on, or nil with a message.
-local function report(result, err)
-  if not result then
-    return nil, err or "the gateway command did not finish"
+local function report(job, err)
+  if not job then
+    return nil, err
   end
-  local line = last_line(result.stdout)
-  if result.exit_code == 0 then
+  if not job.exit_code then
+    return nil, "the gateway command did not finish"
+  end
+  local line = job.out[#job.out] or ""
+  if job.exit_code == 0 then
     return line ~= "" and maki.json.decode(line) or true
   end
-  local data = maki.json.decode(last_line(result.stderr))
+  local data = maki.json.decode(job.errs[#job.errs] or "")
   return nil, (type(data) == "table" and type(data.code) == "string" and data.code)
     or (line ~= "" and line)
-    or ("the command exited with code " .. tostring(result.exit_code))
+    or ("the command exited with code " .. tostring(job.exit_code))
 end
 
 -- Runs a command to the end.
-local function run(args, handlers)
-  local id, err = start(args, handlers)
-  return report(id and maki.fn.jobwait(id, WAIT_MS), err)
+local function run(args)
+  local job, err = launch(args)
+  return report(job and job:wait(), err)
 end
 
 local ready = false
@@ -105,7 +139,7 @@ local function start_gateway()
     return
   end
   ready, failure, stopping = false, nil, false
-  local id, err = start({ "start" }, {
+  local id, err = spawn({ "start" }, {
     on_stdout = function(_, line)
       if line:find("gateway.started", 1, true) then
         ready = true
@@ -176,14 +210,19 @@ local function map_error(_, status, message)
   end
 end
 
+local function read_state()
+  local text, err = maki.fs.read(maki.fs.joinpath(data_dir(), "state.json"))
+  return text and maki.json.decode(text), err
+end
+
 -- The gateway keeps each account's rolling quota in its state file, and
 -- refreshes it while it runs.
 local function fetch_usage(ctx)
-  local text, err = maki.fs.read(maki.fs.joinpath(data_dir(), "state.json"))
-  if not text then
+  local state, err = read_state()
+  if not state then
     return nil, err
   end
-  local accounts = list(maki.json.decode(text).accounts)
+  local accounts = list(state.accounts)
   local limits, plan = {}, nil
   for _, account in ipairs(accounts) do
     local name = value_of(account.label) or account.id
@@ -205,6 +244,19 @@ local function fetch_usage(ctx)
   return { plan = plan, limits = limits }
 end
 
+local function signed_in(ctx, creds, accounts)
+  local labels = {}
+  for index, account in ipairs(accounts) do
+    labels[index] = value_of(account.label) or account.id
+  end
+  local ok, set_err = maki.provider.auth.set(ctx.slug, { key = creds.key })
+  if not ok then
+    error("cannot store the Gemini App key: " .. tostring(set_err))
+  end
+  start_gateway()
+  ctx.print(("Signed in to Gemini as %s. Pick a model with /model."):format(table.concat(labels, ", ")))
+end
+
 local function login(ctx)
   local creds = maki.provider.auth.get(ctx.slug) or {}
   if not creds.key then
@@ -214,28 +266,33 @@ local function login(ctx)
       return
     end
     creds.key = data.key
+    -- A sign-in can finish without maki seeing it, as when it completes in
+    -- the browser while a prompt is open. The account is in place already.
+    local accounts = list((read_state() or {}).accounts)
+    if #accounts > 0 then
+      signed_in(ctx, creds, accounts)
+      return
+    end
   end
 
   -- maki cannot write to a job's stdin, so a pasted redirect URL goes through a file.
   local callback = maki.fs.joinpath(data_dir(), "callback-url")
   local url
-  local id, start_err = start({ "login", callback }, {
-    on_stdout = function(_, line)
-      url = url or line:match("https://accounts%.google%.com/%S+")
-    end,
-  })
-  if not id then
-    ctx.print(start_err)
+  local job, err = launch({ "login", callback }, function(line)
+    url = url or line:match("https://accounts%.google%.com/%S+")
+  end)
+  if not job then
+    ctx.print(err)
     return
   end
   for _ = 1, URL_WAIT_ROUNDS do
-    if url or not maki.fn.jobinfo(id) then
+    if url or job.exit_code then
       break
     end
     maki.async.sleep(POLL_MS)
   end
   if not url then
-    local _, why = report(maki.fn.jobwait(id, WAIT_MS))
+    local _, why = report(job)
     ctx.print("Cannot start the sign-in: " .. tostring(why))
     return
   end
@@ -247,22 +304,18 @@ local function login(ctx)
   if redirect then
     maki.fs.write(callback, redirect .. "\n")
   end
-  local signed, why = report(maki.fn.jobwait(id, WAIT_MS))
+  local signed, why = report(job:wait())
   maki.fs.rm(callback, { force = true })
   if type(signed) ~= "table" then
     ctx.print("Sign-in did not finish: " .. tostring(why))
     return
   end
   local accounts = list(signed.accounts)
-  local account = accounts[#accounts]
-  local ok, set_err = maki.provider.auth.set(ctx.slug, { key = creds.key })
-  if not ok then
-    error("cannot store the Gemini App key: " .. tostring(set_err))
+  if #accounts == 0 then
+    ctx.print("Sign-in did not finish: the gateway holds no account")
+    return
   end
-  start_gateway()
-  ctx.print(("Signed in to Gemini%s. Pick a model with /model."):format(
-    type(account) == "table" and value_of(account.label) and (" as " .. account.label) or ""
-  ))
+  signed_in(ctx, creds, accounts)
 end
 
 local function logout(ctx)

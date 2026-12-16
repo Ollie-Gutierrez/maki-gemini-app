@@ -111,7 +111,16 @@ try {
   fs.mkdirSync(process.env.GATEWAY_DATA_DIR, { recursive: true, mode: 0o700 });
   if (command === "start") await start();
   else if (command === "login") await login(args[0]);
-  else if (command === "key") console.log(JSON.stringify((await openStore()).createKey("maki")));
+  else if (command === "key") {
+    const store = await openStore();
+    try {
+      // One key serves maki. Replace the one an unfinished sign-in left behind.
+      store.data.keys = store.data.keys.filter((key) => key.label !== "maki");
+      console.log(JSON.stringify(store.createKey("maki")));
+    } finally {
+      store.unlock();
+    }
+  }
   else if (command === "logout") await removeAccounts();
   else throw new Error("unknown command: " + command);
 } catch (error) {

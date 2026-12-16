@@ -1,29 +1,50 @@
 -- Run with `lua tests/plugin_test.lua`. maki and the gateway are stubbed, so
--- this covers how the plugin reads the gateway's state and reports errors.
+-- this covers how the plugin reads the gateway's state, reports its errors,
+-- and runs a sign-in.
 local root = (arg[0]:match("^(.*)/") or ".") .. "/.."
 package.path = root .. "/lua/?.lua;" .. package.path
 -- maki.NIL is a userdata: truthy, and not a table. A thread stands in for it.
 local NIL = coroutine.create(function() end)
--- The stubbed JSON decoder hands back this table, so fixtures stay plain Lua.
+-- The stubbed JSON decoder answers from these tables, so fixtures stay Lua.
 local decoded
-local state
+local documents = {
+  ['{"key":"gsk_new"}'] = { key = "gsk_new" },
+  ['{"event":"maki.error","code":"STATE_LOCKED"}'] = { event = "maki.error", code = "STATE_LOCKED" },
+  ['{"event":"login.done","accounts":[{"id":"a1","label":"me@example.com"}]}'] = {
+    event = "login.done",
+    accounts = { { id = "a1", label = "me@example.com" } },
+  },
+}
+-- Each job pops the next event whenever the plugin sleeps, so a test scripts
+-- what the gateway prints and when it exits.
+local events
+local started
+local stored
+local written
 
 maki = {
-  async = { sleep = function() end },
+  async = { sleep = function() (table.remove(events, 1) or function() end)() end },
   env = { state_dir = function() return "/state" end },
+  fn = { jobstart = function(argv, opts) started = { argv = argv, opts = opts }; return 7 end },
   fs = {
     joinpath = function(...) return table.concat({ ... }, "/") end,
+    dirname = function(path) return (path:match("^(.*)/[^/]*")) end,
     read = function(path)
       assert(path == "/state/plugins/gemini-app/state.json", path)
       return state and "{}" or nil, state and nil or "no state file"
     end,
+    write = function(_, text) written = text end,
+    rm = function() return true end,
   },
-  json = { decode = function() return decoded end },
+  json = { decode = function(text) return documents[text] or decoded end },
   log = { warn = function() end },
   provider = {
     register = function(spec) registered = spec end,
     http_error = function(res) return res end,
-    auth = { get = function() return nil end },
+    auth = {
+      get = function() return stored end,
+      set = function(_, creds) stored = creds; return true end,
+    },
   },
 }
 
@@ -80,4 +101,65 @@ assert(mapped.status == 400 and mapped.message:find("quota is used up", 1, true)
 assert(registered.map_error(ctx, 503, "something else") == nil)
 assert(registered.map_error(ctx, 400, "NO_AVAILABLE_ACCOUNTS") == nil)
 
-print("ok usage and errors")
+local printed = {}
+local login_ctx = {
+  slug = "gemini-app",
+  print = function(text) printed[#printed + 1] = text end,
+  open_url = function() end,
+  prompt = function() return "" end,
+}
+local function gateway(text)
+  return function() started.opts.on_stdout(7, text) end
+end
+local function exits(code, text)
+  return function()
+    if text then started.opts.on_stderr(7, text) end
+    started.opts.on_exit(7, code)
+  end
+end
+
+-- Sign-in: the key is minted, the URL arrives, and the flow ends while maki
+-- sits at its prompt. The plugin must still see the result.
+events = {
+  gateway('{"key":"gsk_new"}'),
+  exits(0),
+  gateway("  https://accounts.google.com/o/oauth2/auth?state=s"),
+  gateway('{"event":"login.done","accounts":[{"id":"a1","label":"me@example.com"}]}'),
+  exits(0),
+}
+registered.login(login_ctx)
+assert(stored and stored.key == "gsk_new", "key not stored")
+assert(printed[#printed]:find("me@example.com", 1, true), printed[#printed])
+
+-- A pasted redirect URL reaches the gateway through the callback file.
+stored = nil
+events = {
+  gateway('{"key":"gsk_new"}'),
+  exits(0),
+  gateway("  https://accounts.google.com/o/oauth2/auth?state=s"),
+  gateway('{"event":"login.done","accounts":[{"id":"a1","label":"me@example.com"}]}'),
+  exits(0),
+}
+login_ctx.prompt = function() return "http://localhost:18765/?code=1&state=s" end
+registered.login(login_ctx)
+assert(written == "http://localhost:18765/?code=1&state=s\n", written)
+assert(stored and stored.key == "gsk_new", "key not stored")
+
+-- An account already signed in at the gateway, with no key on maki's side,
+-- is picked up without a browser.
+stored = nil
+events = { gateway('{"key":"gsk_new"}'), exits(0) }
+printed = {}
+state = true
+registered.login(login_ctx)
+assert(stored and stored.key == "gsk_new", "key not stored")
+assert(printed[1]:find("Signed in to Gemini as person@example.com, a2", 1, true), printed[1])
+
+-- A command that fails explains itself from what the gateway printed.
+stored = nil
+events = { exits(1, '{"event":"maki.error","code":"STATE_LOCKED"}') }
+printed = {}
+registered.login(login_ctx)
+assert(stored == nil and printed[1]:find("STATE_LOCKED", 1, true), printed[1])
+
+print("ok usage, errors and sign-in")
