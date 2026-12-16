@@ -244,17 +244,21 @@ local function fetch_usage(ctx)
   return { plan = plan, limits = limits }
 end
 
-local function signed_in(ctx, creds, accounts)
-  local labels = {}
+local function account_names(accounts)
+  local names = {}
   for index, account in ipairs(accounts) do
-    labels[index] = value_of(account.label) or account.id
+    names[index] = value_of(account.label) or account.id
   end
+  return names
+end
+
+local function signed_in(ctx, creds, accounts)
   local ok, set_err = maki.provider.auth.set(ctx.slug, { key = creds.key })
   if not ok then
     error("cannot store the Gemini App key: " .. tostring(set_err))
   end
   start_gateway()
-  ctx.print(("Signed in to Gemini as %s. Pick a model with /model."):format(table.concat(labels, ", ")))
+  ctx.print(("Signed in to Gemini as %s. Pick a model with /model."):format(table.concat(account_names(accounts), ", ")))
 end
 
 local function login(ctx)
@@ -273,6 +277,11 @@ local function login(ctx)
       signed_in(ctx, creds, accounts)
       return
     end
+  end
+
+  local known = account_names(list((read_state() or {}).accounts))
+  if creds.key and #known > 0 then
+    ctx.print(("Already signed in as %s. Finishing another sign-in adds that account.\n"):format(table.concat(known, ", ")))
   end
 
   -- maki cannot write to a job's stdin, so a pasted redirect URL goes through a file.

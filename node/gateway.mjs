@@ -74,20 +74,22 @@ async function login(callbackFile) {
     if (url) input.write(url + "\n");
   }, 250);
   try {
-    const result = await runCliLogin(["--accept-terms"], {
+    await runCliLogin(["--accept-terms"], {
       input,
       output: process.stdout,
       storeOptions: { flockHelper },
     });
-    const store = new StateStore({ createIfMissing: false, flockHelper });
-    store.reload();
-    console.log(
-      JSON.stringify({
-        event: "login.done",
-        ...result,
-        accounts: store.data.accounts.map((account) => ({ id: account.id, label: account.label })),
-      }),
-    );
+    const store = await openStore();
+    try {
+      console.log(
+        JSON.stringify({
+          event: "login.done",
+          accounts: store.data.accounts.map((account) => ({ id: account.id, label: account.label })),
+        }),
+      );
+    } finally {
+      store.unlock();
+    }
   } finally {
     clearInterval(poll);
   }
