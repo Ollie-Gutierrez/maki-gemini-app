@@ -1,8 +1,10 @@
 import { EventEmitter } from 'node:events';
-import { MODEL_SPECS, canonicalModel, isNativeYoutubeModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.mjs';
+import { MODEL_SPECS, canonicalModel, ignoresThinkingInput, isNativeYoutubeModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.mjs';
 import { decodeDocumentDataUrl, decodeImageDataUrl } from '../image-input.mjs';
+import { sortQuotaUsageRows } from './quota.mjs';
 import {
   IMAGE_GEN_ASPECT_RATIOS,
+  IMAGE_GEN_QUALITY_INPUTS,
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
   normalizeImageGenerationRequest,
 } from './native-image-generation.mjs';
@@ -70,7 +72,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
   return Object.freeze([
     {
       name: 'ask_gemini',
-      description: 'Ask Gemini (512k Neon/Carbon/Hydrogen, Flash Lite, or Auto) for review, long-context, PDF, or image analysis.',
+      description: 'Ask Gemini (256k Neon/Carbon/Helium; 128k Helium Low, Flash Lite, or Auto) for review, long-context, PDF, or image analysis.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -88,7 +90,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
             type: 'string',
             enum: [...models],
             description:
-              'Model ID (omit to use default): gemini-neon (512k), gemini-carbon (Pro/Ultra, 512k), gemini-hydrogen (fast, 512k), gemini-flash-lite (128k)' +
+              'Model ID (omit to use default): gemini-neon (256k), gemini-carbon (Pro/Ultra, 256k), gemini-helium (fast, 256k), gemini-helium-low (fast, 128k, fixed low thinking, ignores thinking_level), gemini-flash-lite (128k)' +
               (models.includes('gemini-auto') ? ', gemini-auto (Free/dynamic).' : '.'),
           },
           thinking_level: {
@@ -96,7 +98,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
               { type: 'integer', minimum: 0, maximum: 2 },
               { type: 'string', enum: ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
             ],
-            description: 'Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2).',
+            description: 'Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2). Ignored by models without a thinking control (gemini-helium-low, gemini-auto).',
           },
           images: {
             type: 'array',
@@ -127,7 +129,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
     },
     {
       name: 'gemini_search',
-      description: 'Google Search-grounded query via Gemini Hydrogen with verified source citations.',
+      description: 'Google Search via Gemini Auto in temporary chat. Requires a verified Google invocation; includes citations when available.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -135,7 +137,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
         properties: {
           query: {
             type: 'string',
-            description: 'Public web search query (max ~16 KiB).',
+            description: 'Public web search query (max 16 KiB by default; configurable via GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES).',
           },
           system: {
             type: 'string',
@@ -168,15 +170,15 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
                 },
                 model: {
                   type: 'string',
-                  enum: ['gemini-hydrogen', 'gemini-neon'],
-                  description: 'gemini-hydrogen (default) or gemini-neon (thinking 2).',
+                  enum: ['gemini-helium', 'gemini-neon'],
+                  description: 'gemini-helium (default) or gemini-neon (thinking 2).',
                 },
                 thinking_level: {
                   oneOf: [
                     { type: 'integer', minimum: 0, maximum: 2 },
                     { type: 'string', enum: ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
                   ],
-                  description: '0..2 on gemini-hydrogen (default: 1), or 2 on gemini-neon.',
+                  description: '0..2 on gemini-helium (default: 1), or 2 on gemini-neon.',
                 },
               },
             },
@@ -199,6 +201,11 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
             type: 'string',
             enum: [...IMAGE_GEN_ASPECT_RATIOS],
             description: 'Optional aspect ratio (e.g. "1:1", "16:9", "9:16").',
+          },
+          quality: {
+            type: 'string',
+            enum: [...IMAGE_GEN_QUALITY_INPUTS],
+            description: 'Account tier preference: "auto" (default: prefer Pro/Ultra with fallback), "high"/"hd" (confirmed Pro/Ultra only), or "standard" (prefer Free/Plus). Even "high" can return 1024×1024; resolution is not guaranteed.',
           },
           images: {
             type: 'array',
@@ -262,8 +269,8 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
     {
       name: 'gemini_generate_video',
       description: allowOutputPath
-        ? 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup).'
-        : 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup; HTTP /mcp 5.5 MiB inline cap).',
+        ? 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; temporary chat).'
+        : 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; temporary chat; HTTP /mcp 5.5 MiB inline cap).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -354,7 +361,22 @@ export function formatMcpCitationsMarkdown(annotations) {
   return lines.length ? `\n\n### Sources\n${lines.join('\n')}` : '';
 }
 
-export function normalizeAskGeminiArgs(args, { allowedModels = Object.keys(MODEL_SPECS), loadImages, loadDocuments, deferInlineDecode = false } = {}) {
+// Caller thinking hints are only meaningful once the effective model is known: worker default
+// models, gateway Auto probes and Free-tier fallbacks can resolve to a fixed-level or Auto model
+// that ignores thinking input instead of rejecting it. Deferred arguments (deferThinking) carry the
+// raw hint and `applyAskGeminiThinking()` resolves or strips it after the effective model is known.
+export function applyAskGeminiThinking(payload, effectiveModel, { nativeTool = false } = {}) {
+  if (ignoresThinkingInput(effectiveModel, { nativeTool })) {
+    if (!['thinking_level', 'reasoning_effort', 'reasoning'].some(key => Object.hasOwn(payload, key))) return payload;
+    const { thinking_level: _t, reasoning_effort: _e, reasoning: _r, ...rest } = payload;
+    return rest;
+  }
+  const raw = Object.hasOwn(payload, 'thinking_level') ? payload.thinking_level : undefined;
+  const level = normalizeMcpThinkingLevel(raw);
+  return payload.thinking_level === level ? payload : { ...payload, thinking_level: level };
+}
+
+export function normalizeAskGeminiArgs(args, { allowedModels = Object.keys(MODEL_SPECS), loadImages, loadDocuments, deferInlineDecode = false, deferThinking = false } = {}) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
   }
@@ -376,7 +398,11 @@ export function normalizeAskGeminiArgs(args, { allowedModels = Object.keys(MODEL
       code: 'UNSUPPORTED_MODEL',
     });
   }
-  const thinkingLevel = normalizeMcpThinkingLevel(args.thinking_level);
+  // A fixed-level model (and Auto smart selection) has no thinking control: caller hints are
+  // ignored rather than rejected, and the field is omitted from the payload entirely.
+  const ignoreThinking = ignoresThinkingInput(model);
+  const deferThinkingNow = deferThinking && !ignoreThinking;
+  const thinkingLevel = ignoreThinking || deferThinkingNow ? null : normalizeMcpThinkingLevel(args.thinking_level);
   if (
     Array.isArray(args.images) &&
     Array.isArray(args.documents) &&
@@ -405,7 +431,11 @@ export function normalizeAskGeminiArgs(args, { allowedModels = Object.keys(MODEL
   return {
     model,
     messages,
-    ...(model === 'gemini-auto' ? {} : { thinking_level: thinkingLevel }),
+    ...(ignoreThinking
+      ? {}
+      : deferThinkingNow
+        ? (args.thinking_level !== undefined ? { thinking_level: args.thinking_level } : {})
+        : { thinking_level: thinkingLevel }),
   };
 }
 
@@ -425,8 +455,7 @@ export function normalizeGeminiSearchArgs(args) {
   if (system.trim()) messages.push({ role: 'system', content: system });
   messages.push({ role: 'user', content: query });
   return {
-    model: 'gemini-hydrogen',
-    thinking_level: 1,
+    model: 'gemini-auto',
     native_search: true,
     messages,
   };
@@ -452,18 +481,18 @@ export function normalizeGeminiYoutubeArgs(args) {
   if (system === null) {
     throw Object.assign(new Error('`system` must be a string'), { code: 'INVALID_ARGUMENTS' });
   }
-  const rawModel = args.model === undefined ? 'gemini-hydrogen' : args.model;
+  const rawModel = args.model === undefined ? 'gemini-helium' : args.model;
   if (typeof rawModel !== 'string') {
     throw Object.assign(new Error('`model` must be a string'), { code: 'UNSUPPORTED_MODEL' });
   }
   const model = canonicalModel(rawModel.trim());
-  const defaultThinking = model === 'gemini-hydrogen' ? 1 : 2;
+  const defaultThinking = model === 'gemini-helium' ? 1 : 2;
   const thinkingLevel = args.thinking_level === undefined || args.thinking_level === null
     ? defaultThinking
     : normalizeMcpThinkingLevel(args.thinking_level);
   if (!isNativeYoutubeModeAllowed(model, thinkingLevel)) {
     throw Object.assign(
-      new Error(`Unsupported model/thinking_level for gemini_youtube (${model}, level ${thinkingLevel}). Supported: gemini-hydrogen (0..2) or gemini-neon (2).`),
+      new Error(`Unsupported model/thinking_level for gemini_youtube (${model}, level ${thinkingLevel}). Supported: gemini-helium (0..2) or gemini-neon (2).`),
       { code: 'UNSUPPORTED_NATIVE_YOUTUBE_MODE' },
     );
   }
@@ -471,7 +500,7 @@ export function normalizeGeminiYoutubeArgs(args) {
     ? `Analyze this YouTube video (${canonicalUrl}): ${rawPrompt}`
     : `Watch and summarize this YouTube video (${canonicalUrl}) with key takeaways and timestamps.`;
   const messages = [];
-  if (system.trim()) messages.push({ role: 'system', content: system });
+  if (system.trim()) messages.push({ role: 'system', content: system.trim() });
   messages.push({ role: 'user', content: userText });
   return {
     model,
@@ -532,12 +561,14 @@ export function normalizeGeminiGenerateImageArgs(
       prompt: args.prompt,
       model: defaultModel,
       ...(args.aspect_ratio !== undefined ? { aspect_ratio: args.aspect_ratio } : {}),
+      ...(args.quality !== undefined ? { quality: args.quality } : {}),
       ...(rawImages !== undefined ? { images: rawImages } : {}),
     },
     {
       maxReferenceImages: effectiveMaxRefs,
       defaultModel,
       allowAutoModel,
+      allowNullQuality: false,
       ...(maxPromptBytes !== undefined ? { maxPromptBytes } : {}),
     },
   );
@@ -943,49 +974,213 @@ export function createCaptureResponse() {
   return res;
 }
 
-/** Sanitized pool-level quota summary for Gateway POST /mcp (never exposes emails, labels, tokens, or account IDs). */
-export function formatGatewayPoolQuotaSummary({ overviewData, accountsList = [] } = {}) {
+const TIER_SORT_ORDER = Object.freeze({
+  ultra_neon: 0,
+  ultra: 1,
+  pro: 2,
+  plus: 3,
+  free: 4,
+  unknown: 5,
+});
+
+function tierSortRank(tier) {
+  return Object.hasOwn(TIER_SORT_ORDER, tier) ? TIER_SORT_ORDER[tier] : 99;
+}
+
+function normalizeQuotaWindowKey(rawLabel) {
+  return typeof rawLabel === 'string'
+    ? rawLabel.normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/g, ' ')
+    : '';
+}
+
+function classifyPublicQuotaWindow(rawLabel, unknownIndex) {
+  const key = normalizeQuotaWindowKey(rawLabel);
+  if (key === 'current usage') return { key: 'current usage', label: 'Current usage', isUnknown: false };
+  if (key === 'weekly limit') return { key: 'weekly limit', label: 'Weekly limit', isUnknown: false };
+  return {
+    key: `usage window ${unknownIndex}`,
+    label: `Usage window ${unknownIndex}`,
+    isUnknown: true,
+  };
+}
+
+function remainingPercentFromUsageRow(row) {
+  const pct = row?.providerPercent;
+  if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0 || pct > 100) return null;
+  if (row?.percentMeaning === 'remaining') return Math.max(0, Math.min(100, pct));
+  if (row?.percentMeaning === 'used') return Math.max(0, Math.min(100, 100 - pct));
+  return null;
+}
+
+function isDisabledPoolAccount(acc) {
+  return (
+    acc?.enabled === false ||
+    (typeof acc?.status === 'string' && acc.status.trim().toLowerCase() === 'disabled')
+  );
+}
+
+/** Sanitized structured per-tier pool quota summary for Gateway POST /mcp.
+ * Excludes disabled accounts so their headcount and stale quota snapshots do
+ * not pollute active pool totals or per-tier averages. Never blends different
+ * subscription tiers into one average, and never exposes emails, labels,
+ * tokens, or account IDs.
+ */
+export function buildGatewayPoolQuotaSummary({ overviewData, accountsList = [] } = {}) {
   const avail = overviewData?.availability || {};
-  const tierCounts = new Map();
-  let remainingKnown = 0;
-  let remainingSum = 0;
+  const enabledAccounts = (Array.isArray(accountsList) ? accountsList : []).filter(
+    (acc) => acc && typeof acc === 'object' && !isDisabledPoolAccount(acc),
+  );
+  const tierGroups = new Map();
   let snapshotCount = 0;
-  let usageRowsAccountCount = 0;
-  for (const acc of accountsList) {
-    const tier = acc?.subscription?.tier || 'unknown';
-    tierCounts.set(tier, (tierCounts.get(tier) || 0) + 1);
+
+  for (const acc of enabledAccounts) {
+    const rawTier = typeof acc?.subscription?.tier === 'string' && acc.subscription.tier.trim()
+      ? acc.subscription.tier.trim().toLowerCase()
+      : 'unknown';
+    let group = tierGroups.get(rawTier);
+    if (!group) {
+      group = {
+        tier: rawTier,
+        accountCount: 0,
+        snapshotCount: 0,
+        windowsByKey: new Map(),
+        remainingSum: 0,
+        remainingCount: 0,
+        remainingMin: null,
+      };
+      tierGroups.set(rawTier, group);
+    }
+    group.accountCount += 1;
+
     const q = acc?.quota;
     const pct = q?.remainingPercent;
-    const hasRows = Array.isArray(q?.usageRows) && q.usageRows.length > 0;
+    const usageRows = Array.isArray(q?.usageRows) ? q.usageRows : [];
+    const hasRows = usageRows.length > 0;
     const hasBudgets = Array.isArray(q?.budgets) && q.budgets.length > 0;
-    const hasOfficialSnapshot = Boolean(q && (typeof pct === 'number' || hasRows || hasBudgets || q.source === 'official'));
-    if (hasOfficialSnapshot) snapshotCount++;
-    if (hasRows || hasBudgets) usageRowsAccountCount++;
-    if (typeof pct === 'number' && Number.isFinite(pct)) {
-      remainingKnown++;
-      remainingSum += pct;
+    const hasNumericRemaining = typeof pct === 'number' && Number.isFinite(pct) && pct >= 0 && pct <= 100;
+    const hasOfficialSnapshot = Boolean(q && (hasNumericRemaining || hasRows || hasBudgets || q.source === 'official'));
+    if (hasOfficialSnapshot) {
+      snapshotCount += 1;
+      group.snapshotCount += 1;
+    }
+
+    if (hasRows) {
+      const seenWindowKeysForAccount = new Set();
+      let unknownWindowIdx = 0;
+      for (const row of sortQuotaUsageRows(usageRows)) {
+        const rem = remainingPercentFromUsageRow(row);
+        if (rem === null) continue;
+        const classified = classifyPublicQuotaWindow(row?.label, unknownWindowIdx + 1);
+        if (classified.isUnknown) unknownWindowIdx += 1;
+        const { key, label } = classified;
+        if (seenWindowKeysForAccount.has(key)) continue;
+        seenWindowKeysForAccount.add(key);
+        let win = group.windowsByKey.get(key);
+        if (!win) {
+          win = { label, sum: 0, count: 0, min: rem, max: rem };
+          group.windowsByKey.set(key, win);
+        }
+        win.sum += rem;
+        win.count += 1;
+        if (rem < win.min) win.min = rem;
+        if (rem > win.max) win.max = rem;
+      }
+    }
+
+    if (hasNumericRemaining) {
+      const clamped = Math.max(0, Math.min(100, pct));
+      group.remainingSum += clamped;
+      group.remainingCount += 1;
+      group.remainingMin = group.remainingMin === null ? clamped : Math.min(group.remainingMin, clamped);
     }
   }
+
+  const tiers = [...tierGroups.values()]
+    .sort((a, b) => (tierSortRank(a.tier) - tierSortRank(b.tier)) || a.tier.localeCompare(b.tier))
+    .map((group) => {
+      const rawWindows = [...group.windowsByKey.values()].map((win) => {
+        const avg = Math.max(0, Math.min(100, Math.round(win.sum / win.count)));
+        const min = Math.max(0, Math.min(avg, Math.round(win.min)));
+        const max = Math.max(avg, Math.min(100, Math.round(win.max)));
+        return {
+          label: win.label,
+          accountCount: win.count,
+          avgRemainingPercent: avg,
+          minRemainingPercent: min,
+          maxRemainingPercent: max,
+        };
+      });
+      const windows = sortQuotaUsageRows(rawWindows).slice(0, 16);
+      const remAvg = group.remainingCount > 0 ? Math.max(0, Math.min(100, Math.round(group.remainingSum / group.remainingCount))) : null;
+      const remMin = group.remainingCount > 0 && group.remainingMin !== null
+        ? Math.max(0, Math.min(remAvg, Math.round(group.remainingMin)))
+        : null;
+      return {
+        tier: group.tier,
+        accountCount: group.accountCount,
+        snapshotCount: group.snapshotCount,
+        windows,
+        remainingPercentAvg: remAvg,
+        remainingPercentMin: remMin,
+        remainingPercentCount: group.remainingCount,
+      };
+    });
+
+  return {
+    version: typeof overviewData?.version === 'string' && overviewData.version ? overviewData.version : 'unknown',
+    ready: Boolean(overviewData?.ready),
+    eligibleAccounts: Number.isFinite(avail.eligibleAccounts) ? avail.eligibleAccounts : 0,
+    totalAccounts: enabledAccounts.length,
+    verifiedAccounts: Number.isFinite(avail.verifiedAccounts) ? avail.verifiedAccounts : 0,
+    snapshotCount,
+    tiers,
+  };
+}
+
+/** Format an already-built sanitized pool summary into human-readable text. */
+export function formatGatewayPoolQuotaText(summary) {
   const lines = [
-    `Gemini App2API Pool Status (v${overviewData?.version || 'unknown'})`,
-    `- Ready: ${overviewData?.ready ? 'yes' : 'no'}`,
-    `- Eligible accounts: ${avail.eligibleAccounts ?? 0} / ${accountsList.length} total (${avail.verifiedAccounts ?? 0} verified)`,
+    `Gemini App2API Pool Status (v${summary.version})`,
+    `- Ready: ${summary.ready ? 'yes' : 'no'}`,
+    `- Eligible accounts: ${summary.eligibleAccounts} / ${summary.totalAccounts} total (${summary.verifiedAccounts} verified)`,
   ];
-  if (tierCounts.size) {
-    const tiers = [...tierCounts.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, n]) => `${k}: ${n}`)
-      .join(', ');
-    lines.push(`- Subscription tiers: ${tiers}`);
+  if (summary.tiers.length) {
+    lines.push(`- Subscription tiers: ${summary.tiers.map((t) => `${t.tier}: ${t.accountCount}`).join(', ')}`);
   }
-  if (remainingKnown > 0) {
-    lines.push(`- Saved remaining quota (avg across ${remainingKnown} account(s)): ${Math.round(remainingSum / remainingKnown)}%`);
-  } else if (snapshotCount > 0) {
-    lines.push(
-      `- Saved quota snapshots: ${snapshotCount} account(s) recorded${usageRowsAccountCount ? ` (${usageRowsAccountCount} with detailed usage windows/budgets, not reducible to a single percentage; inspect in /admin Accounts)` : ''}`,
-    );
+  if (summary.snapshotCount > 0) {
+    lines.push(`- Saved quota snapshots: ${summary.snapshotCount} account(s) recorded`);
+    for (const t of summary.tiers) {
+      if (t.windows.length > 0) {
+        const winParts = t.windows.map((w) => {
+          const cov = w.accountCount < t.accountCount ? ` [${w.accountCount}/${t.accountCount}]` : '';
+          return w.accountCount > 1
+            ? `${w.label}${cov} avg ${w.avgRemainingPercent}% (min ${w.minRemainingPercent}%)`
+            : `${w.label}${cov} ${w.avgRemainingPercent}% left`;
+        });
+        const tierCov = t.snapshotCount < t.accountCount ? `${t.snapshotCount}/${t.accountCount} acc` : `${t.snapshotCount} acc`;
+        lines.push(`- Quota [${t.tier}] (${tierCov}): ${winParts.join(', ')}`);
+      } else if (
+        t.remainingPercentCount > 0 &&
+        typeof t.remainingPercentAvg === 'number' &&
+        Number.isFinite(t.remainingPercentAvg)
+      ) {
+        const tierCov = t.remainingPercentCount < t.accountCount ? `${t.remainingPercentCount}/${t.accountCount} acc` : `${t.remainingPercentCount} acc`;
+        const remMin = typeof t.remainingPercentMin === 'number' && Number.isFinite(t.remainingPercentMin)
+          ? t.remainingPercentMin
+          : t.remainingPercentAvg;
+        const remPart = t.remainingPercentCount > 1
+          ? `avg ${t.remainingPercentAvg}% (min ${remMin}%)`
+          : `${t.remainingPercentAvg}% left`;
+        lines.push(`- Quota [${t.tier}] (${tierCov}): ${remPart}`);
+      }
+    }
   } else {
     lines.push('- Saved quota snapshots: none recorded yet (refresh in /admin Accounts to fetch live Google usage)');
   }
   return lines.join('\n');
+}
+
+/** Sanitized pool-level quota summary text for Gateway POST /mcp (per-tier breakdown, never blending tiers). */
+export function formatGatewayPoolQuotaSummary({ overviewData, accountsList = [] } = {}) {
+  return formatGatewayPoolQuotaText(buildGatewayPoolQuotaSummary({ overviewData, accountsList }));
 }

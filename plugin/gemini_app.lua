@@ -26,7 +26,8 @@ local WAIT_MS = 600000
 local MODELS = {
   { prefixes = { "gemini-neon" }, tier = "strong", context_window = 512000 },
   { prefixes = { "gemini-carbon" }, tier = "strong", context_window = 512000 },
-  { prefixes = { "gemini-hydrogen" }, tier = "medium", context_window = 512000 },
+  { prefixes = { "gemini-helium-low" }, tier = "weak", context_window = 128000 },
+  { prefixes = { "gemini-helium" }, tier = "medium", context_window = 256000 },
   { prefixes = { "gemini-flash-lite" }, tier = "weak", context_window = 128000 },
 }
 

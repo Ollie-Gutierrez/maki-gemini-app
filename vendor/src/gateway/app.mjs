@@ -4,9 +4,17 @@ import crypto from "node:crypto";
 import net from "node:net";
 import { TextDecoder } from "node:util";
 import * as protocol from "../native-provider.mjs";
-import { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from "../openai-contract.mjs";
+import {
+  CANONICAL_BUILT,
+  CANONICAL_PROMPT_CHARS,
+  CANONICAL_IMAGE_COUNT,
+  resolveNativeSearchMaxPromptBytes,
+  fixedThinkingLevelFor,
+} from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
+import { resolvePromptToolLimits } from "../prompt-tool-schema.mjs";
 import { Security } from "./security.mjs";
+import { createUpdateChecker } from './update-check.mjs';
 import { openDirectTurn } from "./native-transport.mjs";
 import { runNativeToolTurn } from "./native-search-diagnostic.mjs";
 import { Accounts } from "./accounts.mjs";
@@ -18,6 +26,10 @@ import {
   DEFAULT_MAX_TOTAL_SOCKETS,
 } from "./admission-queue.mjs";
 import { ContinuationCache, buildContinuationPlan } from "./continuation-cache.mjs";
+import {
+  GATEWAY_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
+  createContinuationTurn,
+} from "./continuation-turn.mjs";
 import { QUOTA_DOWNGRADE_REASONS, quotaDowngradeCode, isExplicitQuotaFailure } from "./quota-failover.mjs";
 import { fault } from "./state.mjs";
 import { resolveSessionIdentity, describeRequest } from "./request-identity.mjs";
@@ -39,11 +51,13 @@ import {
   normalizeGeminiGenerateMusicArgs,
   normalizeGeminiGenerateVideoArgs,
   formatMcpCitationsMarkdown,
-  formatGatewayPoolQuotaSummary,
+  buildGatewayPoolQuotaSummary,
+  formatGatewayPoolQuotaText,
   jsonRpcError,
 } from './mcp-core.mjs';
 import {
   normalizeImageGenerationRequest,
+  resolveImageQualityRouting,
   runNativeImageGeneration,
   downloadGeneratedImage as defaultDownloadGeneratedImage,
   MAX_IMAGE_GEN_PROMPT_BYTES,
@@ -172,6 +186,13 @@ function parseIPv6Words(bareHost) {
   ];
   return groups.length === 8 ? groups.map((g) => parseInt(g, 16)) : null;
 }
+/** Parse optional GATEWAY_CHAT_STREAM_THOUGHTS ('0' or '1'; default false). */
+export function parseChatStreamThoughtsEnv(value) {
+  if (value === undefined || value === null || value === "") return false;
+  if (value === "0") return false;
+  if (value === "1") return true;
+  throw fault("INVALID_CHAT_STREAM_THOUGHTS", 400);
+}
 /** Parse optional GATEWAY_ALLOWED_PROBE_HOSTS (comma-separated string or array of host[:port]). */
 export function parseProbeHosts(value) {
   if (value === undefined || value === null || value === "")
@@ -268,7 +289,7 @@ export function errorPayload(error) {
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason === 'hallucinated_caller_result' ? `${code}: upstream emitted a synthetic caller tool result marker. No tool call was released.`
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason ? `${code}: invalid ${toolProtocolReason} layout. No tool call was released.`
         : code === 'UNSUPPORTED_PARAMETER' && param ? `UNSUPPORTED_PARAMETER: ${param}`
-        : code === 'UNSUPPORTED_MODEL' ? (typeof error?.publicMessage === 'string' && error.publicMessage.length > 0 ? `${code}: ${error.publicMessage}` : 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)')
+        : code === 'UNSUPPORTED_MODEL' ? (typeof error?.publicMessage === 'string' && error.publicMessage.length > 0 ? `${code}: ${error.publicMessage}` : `UNSUPPORTED_MODEL: supported models are ${protocol.NATIVE_MODELS.join(', ')} (alias: gemini-argon -> gemini-neon)`)
         : code === 'NATIVE_UPSTREAM_UNAVAILABLE' ? 'NATIVE_UPSTREAM_UNAVAILABLE: upstream Google service temporarily unavailable (HTTP 503 / gRPC UNAVAILABLE)'
         : code === 'SERVER_SHUTDOWN' ? 'SERVER_SHUTDOWN: gateway is restarting; retry the request'
         : code === 'IMAGE_COUNT_EXCEEDED' ? 'IMAGE_COUNT_EXCEEDED: Request exceeds the context window image/media attachment limit (context_length_exceeded). Reduce attached files or compact conversation history, or raise maxRequestImages in gateway settings.'
@@ -276,6 +297,7 @@ export function errorPayload(error) {
         : code === 'PROMPT_TOO_LARGE' ? 'PROMPT_TOO_LARGE: Request exceeds the context window limit (context_length_exceeded). Compact conversation history or reduce prompt size.'
         : code === 'PROMPT_SIZE_LIMIT' ? 'PROMPT_SIZE_LIMIT: Request exceeds the context window prompt size limit (context_length_exceeded). Compact conversation history or raise maxPromptBytes in gateway settings.'
         : code === 'REQUEST_TOO_LARGE' ? 'REQUEST_TOO_LARGE: Request exceeds the context window payload limit (context_length_exceeded). Compact conversation history or reduce request size.'
+        : code === 'MODEL_DOWNGRADE_REJECTED' ? 'MODEL_DOWNGRADE_REJECTED: upstream downgraded the requested model (check account plan eligibility and ensure Gemini Apps Activity / History is enabled on the Google account).'
         : code === 'NATIVE_YOUTUBE_DISABLED' ? 'NATIVE_YOUTUBE_DISABLED: Native YouTube analysis is disabled in gateway settings. Enable nativeYoutubeEnabled in Admin Settings, set GATEWAY_NATIVE_YOUTUBE=1, or run gemini-gateway native-youtube on.'
         : code === 'NATIVE_YOUTUBE_URL_REQUIRED' ? 'NATIVE_YOUTUBE_URL_REQUIRED: native_youtube requests must include a public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).'
         : typeof error?.publicMessage === 'string' && error.publicMessage.length > 0 ? `${code}: ${error.publicMessage}`
@@ -364,6 +386,7 @@ export function createGateway({
   store,
   accounts,
   provider,
+  checkUpdates = createUpdateChecker('gateway', { current: PACKAGE_VERSION }),
   openTurn = openDirectTurn,
   uploadImages,
   downloadImages,
@@ -392,8 +415,19 @@ export function createGateway({
   downgradeBackoffRetries = undefined,
   downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
   downgradeBackoffJitter = 0.15,
+  nativeSearchMaxPromptBytes = undefined,
+  chatStreamThoughts = false,
+  prefixCacheLimits = undefined,
+  toolLimits = undefined,
 } = {}) {
   if (!store) throw new TypeError("store required");
+  if (typeof chatStreamThoughts !== "boolean") {
+    throw fault("INVALID_CHAT_STREAM_THOUGHTS", 400);
+  }
+  const effectiveNativeSearchMaxPromptBytes = resolveNativeSearchMaxPromptBytes(
+    nativeSearchMaxPromptBytes ?? process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES,
+  );
+  const effectiveToolLimits = toolLimits === undefined ? undefined : resolvePromptToolLimits(toolLimits);
   if (queueWaitMs !== undefined && (!Number.isSafeInteger(queueWaitMs) || (queueWaitMs !== 0 && (queueWaitMs < 100 || queueWaitMs > 90000)))) {
     throw fault("INVALID_QUEUE_WAIT_MS");
   }
@@ -423,14 +457,7 @@ export function createGateway({
   const controllers = new Set(),
     inFlightTasks = new Set();
   let admission = null;
-  const continuationCache = new ContinuationCache();
-  const PRE_OUTPUT_CONTINUATION_FALLBACK_CODES = new Set([
-    "CONTINUATION_STALE_HANDLE",
-    "NATIVE_TURN_FAILED",
-    "NATIVE_PRECONDITION_REQUIRED",
-    "NATIVE_HTTP_REJECTED",
-    "NATIVE_INVALID_STATUS",
-  ]);
+  const continuationCache = new ContinuationCache(prefixCacheLimits);
   const auditEvent = (action, target = null) => {
     audit.unshift({ id: crypto.randomUUID(), at: Date.now(), action, target });
     audit.length = Math.min(audit.length, 200);
@@ -471,6 +498,31 @@ export function createGateway({
     onFailover: () => auditEvent("request.failover"),
     onCapacityChange: () => admission?.pump(),
   });
+  // ---- active turn slot + deferred session invalidation (single source of truth) ----
+  // Three sites share this accounting: the AdmissionQueue grant (admission-queue
+  // #createGrant), the inline /v1 turn (execute) and committed native media
+  // (executeCommittedNativeMedia). Keep it in one place: the deferred
+  // provider-session invalidation must only flush once the last accepted turn has
+  // finished, and `admission.pump()` must run after the slot is free.
+  const acquireTurnSlot = () => {
+    active++;
+  };
+  // `pump: false` is for the queue grant, whose release() pumps after decActive()
+  // and after the per-account slot reservation has been released.
+  const releaseTurnSlot = ({ pump = true } = {}) => {
+    active--;
+    if (!active && settingsInvalidationPending) {
+      settingsInvalidationPending = false;
+      provider.sessions?.clear();
+    }
+    if (pump) admission.pump();
+  };
+  // Admin mutations that change credentials or routing either clear provider
+  // sessions now or wait for the last accepted turn to finish.
+  const invalidateProviderSessions = () => {
+    if (active) settingsInvalidationPending = true;
+    else provider.sessions?.clear();
+  };
   admission = new AdmissionQueue({
     queueWaitMs: liveQueueWaitMs(),
     maxPending: liveQueueMaxPending(),
@@ -479,17 +531,13 @@ export function createGateway({
     maxQueuedBytes: maxQueuedRawBytes,
     maxTotalSockets,
     getActive: () => active,
-    incActive: () => { active++; },
-    decActive: () => {
-      active--;
-      if (!active && settingsInvalidationPending) {
-        settingsInvalidationPending = false;
-        provider.sessions?.clear();
-      }
-    },
+    incActive: acquireTurnSlot,
+    decActive: () => releaseTurnSlot({ pump: false }),
     getMaxConcurrent: () => store.settings().maxConcurrent,
-    hasEligibleAccount: (model) => pool.hasEligibleAccount(model),
-    tryReserveAccount: (model, selectionHint) => pool.reserveSlot(model, selectionHint),
+    // Admission only serves chat/Responses (published models), never media routing keys.
+    hasEligibleAccount: (model) => pool.hasEligibleAccount(model, { publishedModel: model }),
+    noEligibleFault: (model) => pool.noAccountFault(model, { publishedModel: model }),
+    tryReserveAccount: (model, selectionHint) => pool.reserveSlot(model, selectionHint, { publishedModel: model }),
   });
   const quotaRefreshJobs = new QuotaRefreshJobs(accounts, {
     onComplete: job => auditEvent('quota.batch.' + job.status, job.id),
@@ -583,6 +631,17 @@ export function createGateway({
       throw fault("PROMPT_SIZE_LIMIT", 413);
     }
   }
+  const normalizeGatewayBody = (route, body, settings) => {
+    const maxImages = effectiveMaxImages(settings);
+    const shared = {
+      maxImages,
+      nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+      ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
+    };
+    return route === "responses"
+      ? protocol.normalizeResponsesRequest(body, { ...shared, includePrompts: false }).body
+      : protocol.normalizeChatRequest(body, shared);
+  };
   async function execute(
     req,
     res,
@@ -608,12 +667,7 @@ export function createGateway({
       assertPromptByteLimit(body);
       settings = store.settings();
       if (!grant && active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
-      const maxImages = effectiveMaxImages(settings);
-      canonical =
-        preNormalized ??
-        (route === "responses"
-          ? protocol.normalizeResponsesRequest(body, { maxImages, includePrompts: false }).body
-          : protocol.normalizeChatRequest(body, { maxImages }));
+      canonical = preNormalized ?? normalizeGatewayBody(route, body, settings);
       if (settings.allowRemoteImages !== true && canonical.messages.some(message =>
         Array.isArray(message.content) && message.content.some(part =>
           part.type === "image_url" && /^https?:/i.test(part.image_url.url))))
@@ -662,7 +716,7 @@ export function createGateway({
     let resolveInFlight;
     const inFlightPromise = new Promise((r) => { resolveInFlight = r; });
     inFlightTasks.add(inFlightPromise);
-    if (!grant) active++;
+    if (!grant) acquireTurnSlot();
     totalRequests++;
     const id = "req_" + crypto.randomUUID(),
       at = Date.now();
@@ -680,9 +734,8 @@ export function createGateway({
     let outputIncomplete = false;
     const providerFailures = [];
     let diagnostic = null;
-    let lease = null;
-    let leaseSettled = false;
-    let deltaAttemptedOnLease = false;
+    let continuationTurn = null;
+    let prefixCacheCommitRejection = null;
     res.setHeader("X-Request-ID", id);
     res.setHeader("X-Gemini-Provider-Attempts", "0");
     res.setHeader("X-Gemini-Failover-Count", "0");
@@ -701,35 +754,34 @@ export function createGateway({
       if (publicRequest && canonical.model === 'gemini-neon' && !canonical.native_search && !canonical.native_youtube)
         diagnostic = nativeDiagnostic.claim(id);
       const prefixCacheActive = publicRequest && !mcp && settings.prefixCacheEnabled === true;
-      const requestGuard = continuationCache.captureGuard(owner, null);
-      const cachePartition = sid || "";
-      const continuationPlan = prefixCacheActive
-        ? (preContinuationPlan ?? buildContinuationPlan(canonical))
-        : null;
-      let prefixCacheHeader = null;
-      let winningUsedDelta = false;
-      let winningSavedWireBytes = 0;
-      let winningSeedGuard = null;
-      let winningShouldSeed = false;
-      if (prefixCacheActive) {
-        if (!continuationPlan?.eligible) {
-          continuationCache.recordBypass();
-          prefixCacheHeader = "bypass";
-        } else if (continuationPlan.canHit) {
-          const availableAccountIds = grant?.reservation?.accountId
+      const availableAccountIds = prefixCacheActive
+        ? (grant?.reservation?.accountId
             ? new Set([grant.reservation.accountId])
-            : new Set(pool.available(canonical.model).map((a) => a.id));
-          lease = continuationCache.acquireLease({
-            owner,
-            partition: cachePartition,
-            prefixHash: continuationPlan.prefixHash,
-            availableAccountIds,
-          });
-          prefixCacheHeader = lease ? "hit" : "miss";
-        } else {
-          prefixCacheHeader = "seed";
-        }
-      }
+            : new Set(pool.available(canonical.model, { publishedModel: canonical.model }).map((a) => a.id)))
+        : null;
+      continuationTurn = createContinuationTurn({
+        cache: continuationCache,
+        enabled: prefixCacheActive,
+        isEnabled: () => store.settings().prefixCacheEnabled === true,
+        canonical,
+        plan: preContinuationPlan,
+        owner,
+        partition: sid || "",
+        availableAccountIds,
+        signal: controller.signal,
+        fallbackCodes: GATEWAY_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
+        delivery: {
+          isReplayBlocked: (err) => delivery.attemptDisposition(err).replayBlocked,
+          discard: () => delivery.discard(),
+          setCachedPromptChars: (chars) => delivery.setCachedPromptChars(chars),
+          onStatusChange: (nextStatus) => {
+            if (!res.headersSent && nextStatus) {
+              res.setHeader("X-Gemini-Prefix-Cache", nextStatus);
+              if (nextStatus !== "bypass") res.removeHeader?.("X-Gemini-Prefix-Cache-Reason");
+            }
+          },
+        },
+      });
       const turn = async (acc, context) => {
         // A fresh attempt inherits nothing from a discarded short fragment.
         if (providerAttempts > 0) delivery.discard();
@@ -737,111 +789,54 @@ export function createGateway({
         providerAttempts++;
         let attemptDiagnostic = null;
         try { attemptDiagnostic = diagnostic?.attempt(); } catch {}
-        const canUseDelta = Boolean(
-          lease &&
-          !leaseSettled &&
-          !deltaAttemptedOnLease &&
-          acc === lease.accountId &&
-          !context.recoveryCode &&
-          !context.recoveryReason,
-        );
-        if (lease && !leaseSettled && !deltaAttemptedOnLease && acc !== lease.accountId) {
-          lease.releaseWithoutCommit();
-          leaseSettled = true;
-          lease = null;
-          if (prefixCacheHeader === "hit") prefixCacheHeader = "miss";
-        }
-        // If a prior delta attempt failed via pool failover (e.g. quota/transient),
-        // this retry runs Full Replay, so clear provisional "hit" header.
-        if (!canUseDelta && prefixCacheHeader === "hit") {
-          prefixCacheHeader = "miss";
-        }
-        if (!res.headersSent) {
-          res.setHeader("X-Gemini-Provider-Attempts", String(providerAttempts));
-          res.setHeader("X-Gemini-Failover-Count", String(providerAttempts - 1));
-          if (context.responseSessionId) res.setHeader('X-Session-ID', context.responseSessionId);
-          if (context.failoverReason) res.setHeader("X-Gemini-Failover-Reason", context.failoverReason);
-          if (providerFailures.length) res.setHeader('X-Gemini-Recovery-Errors', [...new Set(providerFailures.map(f => f.code))].join(','));
-          if (prefixCacheHeader) res.setHeader("X-Gemini-Prefix-Cache", prefixCacheHeader);
-        }
         let attemptTiming = null;
         try { attemptTiming = requestTimings.startAttempt(); } catch {}
+        const includeThoughts = Boolean(
+          chatStreamThoughts &&
+          route === "chat" &&
+          !playground &&
+          !mcp &&
+          !accountTestId &&
+          !canonical.native_search &&
+          !canonical.native_youtube,
+        );
         const baseTurnOptions = {
           ...context,
           timeoutMs: settings.timeoutMs,
           preNormalized: true,
+          nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+          ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
           incrementalOutput: true,
+          includeThoughts,
           deferToolCalls: true,
           outputMode: outputStreaming ? 'stream' : 'buffered',
           getOutputCommitState: delivery.outputCommitState,
           ...(attemptTiming ? { timing: attemptTiming } : {}),
           ...(attemptDiagnostic ? { nativeDiagnostic: attemptDiagnostic } : {}),
         };
-        const attemptSeedGuard = {
-          ...requestGuard,
-          accountEpoch: continuationCache.captureGuard(owner, acc).accountEpoch,
-        };
-        const shouldCaptureSeed = Boolean(
-          prefixCacheActive &&
-          continuationPlan?.canSeed &&
-          !context.recoveryCode,
-        );
         try {
-          if (canUseDelta) {
-            deltaAttemptedOnLease = true;
-            const fullWireStr = canonical[CANONICAL_BUILT]?.messages?.[0]?.content ?? "";
-            const savedChars = Math.max(0, continuationPlan.fullPromptChars - continuationPlan.deltaPromptChars);
-            const savedBytes = Math.max(0, Buffer.byteLength(fullWireStr, "utf8") - Buffer.byteLength(continuationPlan.deltaPrompt ?? "", "utf8"));
-            delivery.setCachedPromptChars(savedChars);
-            try {
-              const deltaResult = await provider.runTurn(acc, canonical, event => delivery.accept(event), {
-                ...baseTurnOptions,
-                wireMessages: continuationPlan.deltaMessages,
-                continuation: { bytes: lease.contBytes, expectedConvId: lease.convId },
-                captureContinuation: true,
-              });
-              winningUsedDelta = true;
-              winningSavedWireBytes = savedBytes;
-              winningShouldSeed = false;
-              winningSeedGuard = null;
-              observeNative(attemptTiming, 'finish', true);
-              return deltaResult;
-            } catch (deltaErr) {
-              const disposition = delivery.attemptDisposition(deltaErr);
-              const canFallbackInPlace =
-                !disposition.replayBlocked &&
-                !controller.signal.aborted &&
-                PRE_OUTPUT_CONTINUATION_FALLBACK_CODES.has(deltaErr?.code);
-              lease.invalidate();
-              leaseSettled = true;
-              lease = null;
-              if (!canFallbackInPlace) throw deltaErr;
-              // Pre-output stale/rejected handle: evict without tainting account health
-              // and immediately run Full Replay on the same account slot.
-              continuationCache.recordFallback();
-              prefixCacheHeader = "fallback";
-              delivery.discard();
-              if (!res.headersSent) res.setHeader("X-Gemini-Prefix-Cache", "fallback");
-              const fallbackResult = await provider.runTurn(acc, canonical, event => delivery.accept(event), {
-                ...baseTurnOptions,
-                captureContinuation: shouldCaptureSeed,
-              });
-              winningUsedDelta = false;
-              winningSavedWireBytes = 0;
-              winningShouldSeed = shouldCaptureSeed;
-              winningSeedGuard = attemptSeedGuard;
-              observeNative(attemptTiming, 'finish', true);
-              return fallbackResult;
-            }
-          }
-          winningUsedDelta = false;
-          winningSavedWireBytes = 0;
-          winningShouldSeed = shouldCaptureSeed;
-          winningSeedGuard = attemptSeedGuard;
-          delivery.setCachedPromptChars(0);
-          const turnResult = await provider.runTurn(acc, canonical, event => delivery.accept(event), {
-            ...baseTurnOptions,
-            captureContinuation: shouldCaptureSeed,
+          const turnResult = await continuationTurn.runAttempt({
+            accountId: acc,
+            recoveryCode: context.recoveryCode,
+            recoveryReason: context.recoveryReason,
+            onBeforeDispatch: ({ status: cacheStatus, bypassReason }) => {
+              if (!res.headersSent) {
+                res.setHeader("X-Gemini-Provider-Attempts", String(providerAttempts));
+                res.setHeader("X-Gemini-Failover-Count", String(providerAttempts - 1));
+                if (context.responseSessionId) res.setHeader('X-Session-ID', context.responseSessionId);
+                if (context.failoverReason) res.setHeader("X-Gemini-Failover-Reason", context.failoverReason);
+                if (providerFailures.length) res.setHeader('X-Gemini-Recovery-Errors', [...new Set(providerFailures.map(f => f.code))].join(','));
+                if (cacheStatus) res.setHeader("X-Gemini-Prefix-Cache", cacheStatus);
+                if (cacheStatus === "bypass" && bypassReason) res.setHeader("X-Gemini-Prefix-Cache-Reason", bypassReason);
+                else res.removeHeader?.("X-Gemini-Prefix-Cache-Reason");
+              }
+            },
+            dispatch: (wireOptions) => provider.runTurn(acc, canonical, event => delivery.accept(event), {
+              ...baseTurnOptions,
+              ...(wireOptions.wireMessages ? { wireMessages: wireOptions.wireMessages } : {}),
+              ...(wireOptions.continuation ? { continuation: wireOptions.continuation } : {}),
+              captureContinuation: wireOptions.captureContinuation,
+            }),
           });
           observeNative(attemptTiming, 'finish', true);
           return turnResult;
@@ -857,7 +852,9 @@ export function createGateway({
           const failure = { accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
             code: errorPayload(error).error.code, ...(evidence ? { nativeEvidence: evidence } : {}) };
           providerFailures.push(failure);
-          if (evidence) try {
+          // Temporary Search can resolve to Auto even when ordinary explicit chat
+          // works. Keep its evidence on the request, not as an entitlement failure.
+          if (evidence && !(canonical.native_search && failure.code === 'MODEL_DOWNGRADE_REJECTED')) try {
             accounts.recordUpstreamError(acc, { at: Date.now(), status: failure.status, code: failure.code,
               model: canonical.model, nativeEvidence: evidence });
           } catch { /* Diagnostic persistence must not replace the provider error. */ }
@@ -871,9 +868,10 @@ export function createGateway({
             sessionId: sid,
             signal: controller.signal,
             model: canonical.model,
+            publishedModel: canonical.model,
             reservation: grant?.reservation ?? null,
             deadlineAt,
-            preferredAccountId: lease?.accountId ?? null,
+            preferredAccountId: continuationTurn.preferredAccountId,
           }, turn);
       if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
       const result = output.result;
@@ -892,42 +890,18 @@ export function createGateway({
       if (!res.headersSent) {
         res.setHeader("X-Request-ID", id);
         res.setHeader("X-Session-ID", output.sessionId);
-        if (prefixCacheHeader) res.setHeader("X-Gemini-Prefix-Cache", prefixCacheHeader);
+        if (continuationTurn.status) res.setHeader("X-Gemini-Prefix-Cache", continuationTurn.status);
+        if (continuationTurn.status === "bypass" && continuationTurn.bypassReason) {
+          res.setHeader("X-Gemini-Prefix-Cache-Reason", continuationTurn.bypassReason);
+        } else {
+          res.removeHeader?.("X-Gemini-Prefix-Cache-Reason");
+        }
         if (Number.isSafeInteger(result.resolvedModeCategory)) res.setHeader("X-Native-Mode", String(result.resolvedModeCategory));
         if (result.thinkingLevel !== null && result.thinkingLevel !== undefined) res.setHeader("X-Thinking-Level", String(result.thinkingLevel));
       }
       await delivery.complete(result);
-      if (prefixCacheActive && !controller.signal.aborted && !outputIncomplete) {
-        const nextPrefixHash = continuationPlan?.computeNextPrefixHash({
-          role: "assistant",
-          content: result.content ?? "",
-          tool_calls: result.calls ?? [],
-        });
-        if (result.continuationHandle && nextPrefixHash && store.settings().prefixCacheEnabled === true) {
-          if (winningUsedDelta && lease && !leaseSettled) {
-            lease.commit({
-              nextPrefixHash,
-              nextContBytes: result.continuationHandle.bytes,
-              nextConvId: result.continuationHandle.conversationId,
-              savedWireBytes: winningSavedWireBytes,
-            });
-            leaseSettled = true;
-          } else if (winningShouldSeed && winningSeedGuard) {
-            continuationCache.commitSeed({
-              owner,
-              partition: cachePartition,
-              accountId,
-              nextPrefixHash,
-              contBytes: result.continuationHandle.bytes,
-              convId: result.continuationHandle.conversationId,
-              guard: winningSeedGuard,
-            });
-          }
-        } else if (lease && !leaseSettled) {
-          lease.invalidate();
-          leaseSettled = true;
-        }
-      }
+      continuationTurn.commit(result, { incomplete: outputIncomplete });
+      prefixCacheCommitRejection = continuationTurn.commitRejection;
     } catch (error) {
       if (controller.signal.reason?.code === 'REQUEST_DEADLINE') {
         error = Object.assign(fault('NATIVE_TURN_TIMEOUT', 504), { nativeEvidence: error.nativeEvidence });
@@ -982,22 +956,12 @@ export function createGateway({
       if (res.headersSent) status = res.statusCode;
       throw error;
     } finally {
-      if (lease && !leaseSettled) {
-        if (deltaAttemptedOnLease) lease.invalidate();
-        else lease.releaseWithoutCommit();
-        leaseSettled = true;
-      }
+      continuationTurn?.dispose();
       observeNative(diagnostic, 'finish', { status, errorCode, providerAttempts });
       if (grant) {
         releaseGrant();
       } else {
-        active--;
-        // Defer session-cache invalidation until all accepted work has finished.
-        if (!active && settingsInvalidationPending) {
-          settingsInvalidationPending = false;
-          provider.sessions?.clear();
-        }
-        admission.pump();
+        releaseTurnSlot();
       }
       controllers.delete(controller);
       clearTimeout(timer);
@@ -1025,6 +989,7 @@ export function createGateway({
         ...(previousRequestId ? { previousRequestId } : {}),
         toolCalls,
         continued,
+        ...(prefixCacheCommitRejection ? { prefixCacheCommitRejection } : {}),
         sessionSource: identity.source,
         providerAttempts,
         providerFailures,
@@ -1081,6 +1046,8 @@ export function createGateway({
       model,
       routingModel,
       excludeConfirmedFree = false,
+      requireConfirmedHighResImageTier = false,
+      preferTierOrder = undefined,
       imageCount = 0,
       runAccount,
     },
@@ -1089,7 +1056,7 @@ export function createGateway({
     const settings = store.settings();
     if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
 
-    active++;
+    acquireTurnSlot();
     totalRequests++;
     let resolveInFlight;
     const inFlightPromise = new Promise((r) => {
@@ -1138,8 +1105,10 @@ export function createGateway({
           model: routingModel,
           deadlineAt,
           ...(excludeConfirmedFree ? { excludeConfirmedFree: true } : {}),
+          ...(requireConfirmedHighResImageTier ? { requireConfirmedHighResImageTier: true } : {}),
+          ...(preferTierOrder !== undefined ? { preferTierOrder } : {}),
         },
-        async (acc) => {
+        async (acc, { skipImageUpscale = false }) => {
           accountId = acc;
           providerAttempts++;
           const attemptDiagnostics = createMediaDiagnostics();
@@ -1152,6 +1121,7 @@ export function createGateway({
             );
             return await runAccount({
               acc,
+              skipImageUpscale,
               accessToken,
               signal: controller.signal,
               deadlineAt,
@@ -1220,12 +1190,7 @@ export function createGateway({
       totalErrors++;
       throw error;
     } finally {
-      active--;
-      if (!active && settingsInvalidationPending) {
-        settingsInvalidationPending = false;
-        provider.sessions?.clear();
-      }
-      admission.pump();
+      releaseTurnSlot();
       controllers.delete(controller);
       clearTimeout(timer);
       if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
@@ -1277,6 +1242,7 @@ export function createGateway({
       maxPromptBytes,
       maxReferenceImages: effectiveImageGenMaxRefs(settings),
     });
+    const qualityRouting = resolveImageQualityRouting(normalized.quality);
     return await executeCommittedNativeMedia(req, res, {
       owner,
       mcp,
@@ -1285,9 +1251,11 @@ export function createGateway({
       mediaLabel: "image",
       model: normalized.model,
       routingModel: normalized.modelSpec.routingModel,
+      requireConfirmedHighResImageTier: qualityRouting.requireConfirmedHighResImageTier,
+      preferTierOrder: qualityRouting.preferTierOrder,
       imageCount: normalized.images.length,
-      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) =>
-        runNativeImageGeneration(accessToken, normalized, {
+      runAccount: ({ acc, skipImageUpscale, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) =>
+        runNativeImageGeneration(accessToken, skipImageUpscale ? { ...normalized, quality: 'standard' } : normalized, {
           signal,
           deadlineAt,
           timeoutMs: Math.max(1000, deadlineAt - Date.now()),
@@ -1324,6 +1292,7 @@ export function createGateway({
       mediaLabel: "music",
       model: normalized.model,
       routingModel: normalized.modelSpec.routingModel,
+      preferTierOrder: "lowest_first",
       imageCount: 0,
       runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) =>
         runNativeMusicGeneration(accessToken, normalized, {
@@ -1366,6 +1335,7 @@ export function createGateway({
       model: normalized.model,
       routingModel: normalized.modelSpec.routingModel,
       excludeConfirmedFree: true,
+      preferTierOrder: "lowest_first",
       imageCount: normalized.images.length,
       runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) => {
         diagnostics?.setPhase?.("generating");
@@ -1382,7 +1352,6 @@ export function createGateway({
           pollTurn: pollVideoTurn,
           downloadVideo: downloadGeneratedVideo,
           downloadThumbnail: downloadGeneratedImage,
-          ...(deleteConversation ? { deleteConversation } : {}),
           onGenerationCommitted,
         });
       },
@@ -1544,7 +1513,11 @@ export function createGateway({
           const body = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
           only(body, ["password"]);
-          const login = security.login(body.password, req.socket.remoteAddress);
+          const login = await security.login(
+            body.password,
+            req.socket.remoteAddress,
+          );
+          if (req.aborted || res.destroyed) return;
           res.setHeader("Set-Cookie", security.cookie(login.token));
           auditEvent("admin.login");
           return json(res, { csrf: login.csrf, authRequired: security.adminAuthRequired });
@@ -1579,6 +1552,13 @@ export function createGateway({
           res.setHeader("Set-Cookie", security.cookie("", { clear: true }));
           auditEvent("admin.logout");
           return json(res, { ok: true });
+        }
+        if (req.method === 'POST' && p === '/admin/api/updates/check') {
+          const input = await readJson(req, 1024);
+          if (req.aborted || res.destroyed) return;
+          only(input, ['manual']);
+          if (input.manual !== undefined && typeof input.manual !== 'boolean') throw fault('INVALID_REQUEST');
+          return json(res, await checkUpdates({ manual: input.manual === true }));
         }
         if (req.method === "GET" && p === "/admin/api/overview")
           return json(res, overview());
@@ -1676,38 +1656,59 @@ export function createGateway({
           only(input, ["model"]);
           const model = protocol.canonicalModel(input.model);
           if (!protocol.NATIVE_MODELS.includes(model)) throw fault("UNSUPPORTED_MODEL");
-          return await execute(req, res, { model, messages: [{ role: "user", content: "Reply with OK." }], thinking_level: 2 }, { owner: "admin-account-test", route: "chat", accountTestId: accountTest[1] });
+          // A fixed-level model ignores caller thinking hints, so ask for its wire level (else the default 2).
+          return await execute(req, res, { model, messages: [{ role: "user", content: "Reply with OK." }], thinking_level: fixedThinkingLevelFor(model) ?? 2 }, { owner: "admin-account-test", route: "chat", accountTestId: accountTest[1] });
         }
-        const subscriptionRefresh = p.match(/^\/admin\/api\/accounts\/([a-zA-Z0-9_-]+)\/subscription$/);
-        if (subscriptionRefresh && req.method === "POST") {
+        const accountLookup = p.match(/^\/admin\/api\/accounts\/([a-zA-Z0-9_-]+)\/(subscription|history|memory|quota)$/);
+        const updatePreference = (accountLookup?.[2] === 'memory' || accountLookup?.[2] === 'history') && req.method === 'PATCH';
+        if (accountLookup && (req.method === 'POST' || updatePreference)) {
+          const [, id, kind] = accountLookup;
           const body = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
-          only(body, []);
+          only(body, updatePreference ? ['enabled', 'confirmed'] : []);
           const controller = new AbortController();
           const cancel = () => { if (!res.writableEnded) controller.abort(); };
           req.once("aborted", cancel); res.once("close", cancel); controllers.add(controller);
           if (req.aborted || res.destroyed) cancel();
           try {
-            const subscription = await accounts.refreshSubscription(subscriptionRefresh[1], { signal: controller.signal });
-            auditEvent("subscription.refresh", subscriptionRefresh[1]);
-            return json(res, { subscription });
-          } finally {
-            req.off("aborted", cancel); res.off("close", cancel); controllers.delete(controller);
-          }
-        }
-        const quotaRefresh = p.match(new RegExp("^/admin/api/accounts/([a-zA-Z0-9_-]+)/quota$"));
-        if (quotaRefresh && req.method === "POST") {
-          const body = await readJson(req, 4096);
-          if (req.aborted || res.destroyed) return;
-          only(body, []);
-          const controller = new AbortController();
-          const cancel = () => { if (!res.writableEnded) controller.abort(); };
-          req.once("aborted", cancel); res.once("close", cancel); controllers.add(controller);
-          if (req.aborted || res.destroyed) cancel();
-          try {
-            const quota = await accounts.refreshQuota(quotaRefresh[1], { signal: controller.signal });
-            auditEvent("quota.refresh", quotaRefresh[1]);
-            return json(res, { quota });
+            const options = { signal: controller.signal };
+            if (updatePreference) {
+              let dispatched = false;
+              try {
+                const updated = kind === 'memory'
+                  ? await accounts.updateMemory(id, {
+                      ...options,
+                      enabled: body.enabled,
+                      confirmed: body.confirmed,
+                      onDispatch: () => {
+                        dispatched = true;
+                        continuationCache.evictByAccount(id);
+                      },
+                    })
+                  : await accounts.updateHistory(id, {
+                      ...options,
+                      enabled: body.enabled,
+                      confirmed: body.confirmed,
+                      onDispatch: () => {
+                        dispatched = true;
+                        continuationCache.evictByAccount(id);
+                      },
+                    });
+                auditEvent(`${kind}.updated`, id);
+                return json(res, { [kind]: updated });
+              } catch (error) {
+                if (dispatched) auditEvent(`${kind}.unconfirmed`, id);
+                throw error;
+              } finally {
+                if (dispatched) continuationCache.evictByAccount(id);
+              }
+            }
+            const result = kind === 'subscription' ? await accounts.refreshSubscription(id, options)
+              : kind === 'quota' ? await accounts.refreshQuota(id, options)
+              : kind === 'memory' ? await accounts.checkMemory(id, options)
+              : await accounts.checkHistory(id, options);
+            auditEvent(`${kind}.${kind === 'subscription' || kind === 'quota' ? 'refresh' : 'check'}`, id);
+            return json(res, { [kind]: result });
           } finally {
             req.off("aborted", cancel); res.off("close", cancel); controllers.delete(controller);
           }
@@ -1717,16 +1718,14 @@ export function createGateway({
           const body = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
           accounts.update(acc[1], body);
-          if (active) settingsInvalidationPending = true;
-          else provider.sessions?.clear();
+          invalidateProviderSessions();
           auditEvent("account.updated", acc[1]);
           return json(res, { ok: true });
         }
         if (acc && req.method === "DELETE") {
           accounts.remove(acc[1]);
           pool.forgetAccount(acc[1]);
-          if (active) settingsInvalidationPending = true;
-          else provider.sessions?.clear();
+          invalidateProviderSessions();
           auditEvent("account.removed", acc[1]);
           return json(res, { ok: true });
         }
@@ -1758,6 +1757,65 @@ export function createGateway({
         }
         if (p === "/admin/api/settings" && req.method === "GET")
           return json(res, effectiveSettings());
+        const prefixCacheAdminSnapshot = () => {
+          const snap = continuationCache.snapshot({
+            enabled: store.settings().prefixCacheEnabled === true,
+            includeAccounts: true,
+          });
+          const byId = new Map((snap.accounts || []).map((row) => [row.accountId, row]));
+          const knownIds = new Set();
+          const accountsList = store.data.accounts.map((a) => {
+            knownIds.add(a.id);
+            const stats = byId.get(a.id);
+            return {
+              accountId: a.id,
+              entries: stats?.entries ?? 0,
+              available: stats?.available ?? 0,
+              leased: stats?.leased ?? 0,
+              turns: stats?.turns ?? 0,
+            };
+          });
+          for (const [accountId, stats] of byId.entries()) {
+            if (!knownIds.has(accountId)) {
+              accountsList.push({
+                accountId,
+                entries: stats.entries,
+                available: stats.available,
+                leased: stats.leased,
+                turns: stats.turns,
+              });
+            }
+          }
+          accountsList.sort((a, b) => b.entries - a.entries || a.accountId.localeCompare(b.accountId));
+          return { ...snap, accounts: accountsList };
+        };
+        if (p === "/admin/api/prefix-cache" && req.method === "GET")
+          return json(res, prefixCacheAdminSnapshot());
+        if (p === "/admin/api/prefix-cache/clear" && req.method === "POST") {
+          const body = await readJson(req, 4096);
+          if (req.aborted || res.destroyed) return;
+          only(body, ["scope", "accountId"]);
+          if (body.scope === "all") {
+            if (body.accountId !== undefined) throw fault("INVALID_PREFIX_CACHE_CLEAR", 400);
+            const cleared = continuationCache.clear();
+            auditEvent("prefix_cache.cleared", "all");
+            return json(res, { ok: true, scope: "all", cleared, prefixCache: prefixCacheAdminSnapshot() });
+          }
+          if (body.scope === "account") {
+            if (typeof body.accountId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.accountId)) {
+              throw fault("INVALID_PREFIX_CACHE_CLEAR", 400);
+            }
+            const known = store.data.accounts.some((a) => a.id === body.accountId);
+            const liveBefore = continuationCache
+              .snapshot({ enabled: true, includeAccounts: true })
+              .accounts?.some((a) => a.accountId === body.accountId);
+            if (!known && !liveBefore) throw fault("ACCOUNT_NOT_FOUND", 404);
+            const cleared = continuationCache.evictByAccount(body.accountId);
+            auditEvent("prefix_cache.cleared", body.accountId);
+            return json(res, { ok: true, scope: "account", accountId: body.accountId, cleared, prefixCache: prefixCacheAdminSnapshot() });
+          }
+          throw fault("INVALID_PREFIX_CACHE_CLEAR", 400);
+        }
         if (p === "/admin/api/settings" && req.method === "PATCH") {
           const body = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
@@ -1765,10 +1823,7 @@ export function createGateway({
           admission.reconfigure();
           if (value.prefixCacheEnabled !== true) continuationCache.clear();
           // Accepted work keeps its settings snapshot; saving never aborts it.
-          if (active) settingsInvalidationPending = true;
-          else {
-            provider.sessions?.clear();
-          }
+          invalidateProviderSessions();
           auditEvent("settings.updated");
           return json(res, { ...effectiveSettings(), ...value, port: effectiveSettings().port });
         }
@@ -1880,10 +1935,7 @@ export function createGateway({
           ) {
             throw fault("GATEWAY_BUSY", 429);
           }
-          const maxImages = effectiveMaxImages(settings);
-          const canonical = route === 'responses'
-            ? protocol.normalizeResponsesRequest(body, { maxImages, includePrompts: false }).body
-            : protocol.normalizeChatRequest(body, { maxImages });
+          const canonical = normalizeGatewayBody(route, body, settings);
           if (settings.allowRemoteImages !== true && canonical.messages.some(message =>
             Array.isArray(message.content) && message.content.some(part =>
               part.type === "image_url" && /^https?:/i.test(part.image_url.url)))) {
@@ -1912,8 +1964,13 @@ export function createGateway({
             const cachedAccountId = preContinuationPlan?.canHit
               ? continuationCache.peekAccountId(owner, identity.sessionId || "", preContinuationPlan.prefixHash)
               : null;
-            const selectionHint = cachedAccountId && !baseHint?.preferredAccountId
-              ? { ...baseHint, preferredAccountId: cachedAccountId }
+            // The cursor's account is the only one that can serve this turn as a delta, so
+            // it must outrank the session hint here; the non-queued path already prefers the
+            // lease account over session affinity (pool.run preferredAccountId). Keep the
+            // session affinity as the pool's second preference so an unavailable cursor
+            // account degrades to the sticky session account, not straight to tier / rotation.
+            const selectionHint = cachedAccountId
+              ? { ...baseHint, preferredAccountId: cachedAccountId, fallbackPreferredAccountId: baseHint?.preferredAccountId ?? null }
               : baseHint;
             admissionGrant = await admission.acquire({
               model: canonical.model,
@@ -1963,17 +2020,27 @@ export function createGateway({
             maxReferenceImages: effectiveImageGenMaxRefs(settings),
           });
           const result = await executeImageGeneration(req, res, body, { owner, normalized });
-          return json(res, {
-            created: result.created,
-            data: result.images.map((img) => ({
-              b64_json: img.data.toString("base64"),
-              mime_type: img.mimeType,
-              width: img.width,
-              height: img.height,
-            })),
-            model: result.model,
-            ...(result.attribution ? { attribution: result.attribution } : {}),
-          });
+          const qualityRouting = resolveImageQualityRouting(normalized.quality);
+          return json(
+            res,
+            {
+              created: result.created,
+              data: result.images.map((img) => ({
+                b64_json: img.data.toString("base64"),
+                mime_type: img.mimeType,
+                width: img.width,
+                height: img.height,
+              })),
+              model: result.model,
+              ...(result.attribution ? { attribution: result.attribution } : {}),
+            },
+            200,
+            {
+              "X-Gemini-Image-Quality": normalized.quality,
+              "X-Gemini-Image-Quality-Routing": qualityRouting.routingLabel,
+              ...(result.images[0]?.downloadSource ? { "X-Gemini-Image-Download": result.images[0].downloadSource } : {}),
+            },
+          );
         }
         if (req.method === "POST" && p === "/v1/music/generations") {
           const settings = store.settings();
@@ -2047,9 +2114,6 @@ export function createGateway({
             })),
             model: result.model,
             ...(result.attribution ? { attribution: result.attribution } : {}),
-            ...(result.conversationCleanedUp !== null && result.conversationCleanedUp !== undefined
-              ? { conversation_cleaned_up: result.conversationCleanedUp }
-              : {}),
           });
         }
         throw fault("UNSUPPORTED_ENDPOINT", 404);
@@ -2123,7 +2187,18 @@ export function createGateway({
                 maxWaitMs: store.settings().timeoutMs,
               });
             }
-            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, admissionGrant });
+            // /mcp is a stateless tool RPC: it must not join the caller's chat session
+            // record. A header-derived identity would let ask_gemini overwrite chat
+            // affinity / lastFailure, extend the session TTL, and (with queueing on)
+            // record a failover event against a reservation that never used the affinity.
+            // An empty identity keeps pool.run on its ephemeral, unkeyed session.
+            await execute(req, capture, payloadWithBytes, {
+              owner,
+              route: "chat",
+              mcp: true,
+              admissionGrant,
+              identity: { sessionId: undefined, source: "mcp" },
+            });
             admissionGrant = null;
           } finally {
             admissionGrant?.release();
@@ -2270,6 +2345,8 @@ export function createGateway({
                   content,
                   _meta: {
                     model: result.model,
+                    quality: normalized.quality,
+                    ...(first.downloadSource ? { downloadSource: first.downloadSource } : {}),
                     mimeType: first.mimeType,
                     width: first.width,
                     height: first.height,
@@ -2417,9 +2494,6 @@ export function createGateway({
                   ...(first.height ? { height: first.height } : {}),
                   ...(first.durationMs ? { durationMs: first.durationMs } : {}),
                   ...(result.attribution ? { attribution: result.attribution } : {}),
-                  ...(result.conversationCleanedUp !== null && result.conversationCleanedUp !== undefined
-                    ? { conversationCleanedUp: result.conversationCleanedUp }
-                    : {}),
                 };
                 const videoOnlyPayload = {
                   content: [{ type: "text", text: baseMetaLine }, videoBlock],
@@ -2459,11 +2533,12 @@ export function createGateway({
                 };
               }
               if (name === "gemini_quota") {
-                const text = formatGatewayPoolQuotaSummary({
+                const structuredContent = buildGatewayPoolQuotaSummary({
                   overviewData: overview(),
                   accountsList: accounts.list(),
                 });
-                return { content: [{ type: "text", text }] };
+                const text = formatGatewayPoolQuotaText(structuredContent);
+                return { content: [{ type: "text", text }], structuredContent };
               }
               return { isError: true, content: [{ type: "text", text: `Unknown tool: ${name}` }] };
             } catch (err) {

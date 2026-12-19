@@ -35,7 +35,7 @@ Or install manually into `<maki-data>/site/pack/<group>/start/maki-gemini-app/` 
 
    Your browser opens the Google sign-in. On the same machine it completes on its own; over SSH, copy the `http://localhost:...` redirect URL from the browser address bar and paste it into the prompt. Completing the sign-in also accepts the Gemini app Terms of Service for that account.
 
-2. Select a model with `/model` under the `gemini-app/` prefix: `gemini-neon` (default), `gemini-carbon`, `gemini-hydrogen`, or `gemini-flash-lite`.
+2. Select a model with `/model` under the `gemini-app/` prefix: `gemini-neon` (default), `gemini-carbon`, `gemini-helium`, `gemini-helium-low`, or `gemini-flash-lite`.
 
 3. Check each account's rolling quota with `/usage`. The gateway refreshes it every ten minutes while maki runs.
 
