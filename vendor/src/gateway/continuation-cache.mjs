@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import { fault } from "./oauth-client-defaults.mjs";
 import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-response-limits.mjs";
-import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.mjs";
-import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.mjs";
+import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools } from "../tool-protocol.mjs";
+import { NATIVE_MODELS, MODEL_MODES, CANONICAL_BUILT, canonicalModel, temporaryChatForMode } from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
+import { buildDeltaProjection, isMediaPart } from "./continuation-prompt.mjs";
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 128;
 export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 8;
@@ -11,8 +12,14 @@ export const MIN_CONTINUATION_ENTRIES = 1;
 export const MAX_CONTINUATION_ENTRIES = 1024;
 export const PREFIX_CACHE_MAX_ENTRIES_ENV = "GATEWAY_PREFIX_CACHE_MAX_ENTRIES";
 export const PREFIX_CACHE_MAX_PER_OWNER_ENV = "GATEWAY_PREFIX_CACHE_MAX_PER_OWNER";
-export const DEFAULT_CONTINUATION_IDLE_TTL_MS = 25 * 60 * 1000;
-export const DEFAULT_CONTINUATION_MAX_AGE_MS = 60 * 60 * 1000;
+export const PREFIX_CACHE_IDLE_TTL_MINUTES_ENV = "GEMINI_PREFIX_CACHE_IDLE_TTL_MINUTES";
+export const PREFIX_CACHE_MAX_AGE_MINUTES_ENV = "GEMINI_PREFIX_CACHE_MAX_AGE_MINUTES";
+export const MIN_CONTINUATION_TTL_MINUTES = 1;
+export const MAX_CONTINUATION_TTL_MINUTES = 1440;
+export const DEFAULT_CONTINUATION_IDLE_TTL_MINUTES = 60;
+export const DEFAULT_CONTINUATION_MAX_AGE_MINUTES = 180;
+export const DEFAULT_CONTINUATION_IDLE_TTL_MS = DEFAULT_CONTINUATION_IDLE_TTL_MINUTES * 60 * 1000;
+export const DEFAULT_CONTINUATION_MAX_AGE_MS = DEFAULT_CONTINUATION_MAX_AGE_MINUTES * 60 * 1000;
 export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 64;
 export const PREFIX_CACHE_BYPASS_REASONS = Object.freeze([
   "invalid_request",
@@ -26,11 +33,11 @@ export const PREFIX_CACHE_BYPASS_REASONS = Object.freeze([
 ]);
 export { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH };
 
-function parseBoundedPositiveIntEnv(raw, code) {
+function parseBoundedPositiveIntEnv(raw, code, { min = MIN_CONTINUATION_ENTRIES, max = MAX_CONTINUATION_ENTRIES } = {}) {
   if (raw === undefined || raw === null || raw === "") return undefined;
   if (typeof raw !== "string" || !/^\d{1,5}$/.test(raw.trim())) throw fault(code);
   const value = Number(raw.trim());
-  if (!Number.isSafeInteger(value) || value < MIN_CONTINUATION_ENTRIES || value > MAX_CONTINUATION_ENTRIES) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
     throw fault(code);
   }
   return value;
@@ -42,6 +49,60 @@ export function parsePrefixCacheMaxEntriesEnv(raw) {
 
 export function parsePrefixCacheMaxPerOwnerEnv(raw) {
   return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_PER_OWNER");
+}
+
+export function parsePrefixCacheIdleTtlMinutesEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_IDLE_TTL_MINUTES", {
+    min: MIN_CONTINUATION_TTL_MINUTES,
+    max: MAX_CONTINUATION_TTL_MINUTES,
+  });
+}
+
+export function parsePrefixCacheMaxAgeMinutesEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_AGE_MINUTES", {
+    min: MIN_CONTINUATION_TTL_MINUTES,
+    max: MAX_CONTINUATION_TTL_MINUTES,
+  });
+}
+
+export function resolvePrefixCacheTtlOptions(options = undefined) {
+  if (options === undefined || options === null) {
+    return {
+      idleTtlMs: DEFAULT_CONTINUATION_IDLE_TTL_MS,
+      maxAgeMs: DEFAULT_CONTINUATION_MAX_AGE_MS,
+    };
+  }
+  if (typeof options !== "object" || Array.isArray(options)) {
+    throw fault("INVALID_PREFIX_CACHE_IDLE_TTL_MINUTES");
+  }
+  const { idleTtlMinutes, maxAgeMinutes } = options;
+  if (
+    idleTtlMinutes !== undefined &&
+    (!Number.isSafeInteger(idleTtlMinutes) || idleTtlMinutes < MIN_CONTINUATION_TTL_MINUTES || idleTtlMinutes > MAX_CONTINUATION_TTL_MINUTES)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_IDLE_TTL_MINUTES");
+  }
+  if (
+    maxAgeMinutes !== undefined &&
+    (!Number.isSafeInteger(maxAgeMinutes) || maxAgeMinutes < MIN_CONTINUATION_TTL_MINUTES || maxAgeMinutes > MAX_CONTINUATION_TTL_MINUTES)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_AGE_MINUTES");
+  }
+  const resolvedIdleMinutes = idleTtlMinutes ?? DEFAULT_CONTINUATION_IDLE_TTL_MINUTES;
+  const resolvedMaxAgeMinutes = maxAgeMinutes ?? DEFAULT_CONTINUATION_MAX_AGE_MINUTES;
+  if (resolvedIdleMinutes > resolvedMaxAgeMinutes) {
+    throw fault("INVALID_PREFIX_CACHE_TTL_RANGE");
+  }
+  return {
+    idleTtlMs: resolvedIdleMinutes * 60 * 1000,
+    maxAgeMs: resolvedMaxAgeMinutes * 60 * 1000,
+  };
+}
+
+export function resolvePrefixCacheTtlEnv(env = {}) {
+  const idleTtlMinutes = parsePrefixCacheIdleTtlMinutesEnv(env?.[PREFIX_CACHE_IDLE_TTL_MINUTES_ENV]);
+  const maxAgeMinutes = parsePrefixCacheMaxAgeMinutesEnv(env?.[PREFIX_CACHE_MAX_AGE_MINUTES_ENV]);
+  return resolvePrefixCacheTtlOptions({ idleTtlMinutes, maxAgeMinutes });
 }
 
 export function resolvePrefixCacheLimits(limits = undefined) {
@@ -99,9 +160,36 @@ function normalizeToolCallIdForPrefixKey(id) {
   return GATEWAY_STRICT_TOOL_CALL_ID_RE.test(id) ? `call_${id.slice(4)}` : id;
 }
 
+function sha256(text) {
+  return crypto.createHash("sha256").update(text).digest("hex");
+}
+
+export { isMediaPart };
+
+export function messageHasMedia(msg) {
+  return Array.isArray(msg?.content) && msg.content.some(isMediaPart);
+}
+
+function normalizeContentPartForPrefixKey(part) {
+  if (part?.type === "text" || part?.type === "input_text") {
+    return { type: "text", text: typeof part.text === "string" ? part.text : "" };
+  }
+  if (isMediaPart(part)) {
+    return { type: part.type, sha256: sha256(String(canonicalJsonValue(part))) };
+  }
+  return {
+    type: String(part?.type || "unknown"),
+    sha256: sha256(String(canonicalJsonValue(part ?? null))),
+  };
+}
+
 function normalizeMessageForPrefixKey(message) {
   const role = message.role;
-  const content = typeof message.content === "string" ? message.content : "";
+  const content = Array.isArray(message.content)
+    ? message.content.map(normalizeContentPartForPrefixKey)
+    : typeof message.content === "string"
+      ? message.content
+      : "";
   if (role === "tool") {
     return { role, tool_call_id: normalizeToolCallIdForPrefixKey(message.tool_call_id), content };
   }
@@ -111,7 +199,7 @@ function normalizeMessageForPrefixKey(message) {
       name: call.function.name,
       arguments: canonicalJsonValue(parseBoundedJson(call.function.arguments)),
     }));
-    const normalizedContent = calls.length && !content.trim() ? "" : content;
+    const normalizedContent = calls.length && typeof content === "string" && !content.trim() ? "" : content;
     return calls.length ? { role, content: normalizedContent, tool_calls: calls } : { role, content };
   }
   return { role, content };
@@ -142,6 +230,8 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
     prefixHash: null,
     deltaMessages: null,
     deltaPrompt: null,
+    deltaImages: null,
+    deltaWire: null,
     fullPromptChars: 0,
     deltaPromptChars: 0,
     computeNextPrefixHash: () => null,
@@ -154,15 +244,10 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
   if (body.native_youtube) return makeIneligible("native_youtube");
   if (body.response_format) return makeIneligible("response_format");
   const resolvedModel = canonicalModel(body.model);
-  if (resolvedModel === "gemini-auto" || !NATIVE_MODELS.includes(resolvedModel)) return makeIneligible("unsupported_model");
+  if (!NATIVE_MODELS.includes(resolvedModel)) return makeIneligible("unsupported_model");
   if (!Array.isArray(body.messages) || body.messages.length === 0) return makeIneligible("invalid_request");
   const seenNormalizedCallIds = new Map();
   for (const msg of body.messages) {
-    if (Array.isArray(msg?.content)) {
-      if (msg.content.some((part) => part?.type === "image_url" || part?.type === "input_image" || part?.type === "input_audio" || part?.type === "video_url" || part?.type === "file" || part?.type === "input_file")) {
-        return makeIneligible("media");
-      }
-    }
     if (msg?.role === "assistant" && Array.isArray(msg.tool_calls)) {
       for (const call of msg.tool_calls) {
         const rawId = call?.id;
@@ -175,7 +260,6 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
     }
   }
   const built = body[CANONICAL_BUILT] ?? null;
-  if (built?.images?.length > 0) return makeIneligible("media");
 
   let lastAssistantIdx = -1;
   for (let i = body.messages.length - 1; i >= 0; i--) {
@@ -194,6 +278,7 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
   const identities = body[RESPONSE_TOOL_IDENTITIES];
   const policyHash = crypto.createHash("sha256").update(JSON.stringify({
     model: resolvedModel,
+    temporaryChat: temporaryChatForMode(resolvedModel === "gemini-auto" ? null : MODEL_MODES[resolvedModel]),
     thinkingLevel: body.thinking_level ?? null,
     parallelToolCalls: body.parallel_tool_calls ?? true,
     tools: serializedTools,
@@ -208,43 +293,19 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
   let prefixHash = null;
   let deltaPrompt = null;
   let deltaMessages = null;
+  let deltaImages = null;
 
-  if (lastAssistantIdx >= 0) {
-    const rawDelta = body.messages.slice(lastAssistantIdx + 1);
-    const deltaRolesSafe = rawDelta.length > 0 && rawDelta.every((m) => m.role === "user" || m.role === "tool");
-    if (deltaRolesSafe) {
-      const prevAssistant = body.messages[lastAssistantIdx];
-      const callIndexById = new Map();
-      (prevAssistant?.tool_calls ?? []).forEach((call, index) => {
-        if (call?.id) callIndexById.set(call.id, { index, name: call.function?.name ?? "" });
-      });
-      const renderedParts = [];
-      let hasToolResults = false;
-      for (const msg of rawDelta) {
-        const content = typeof msg.content === "string" ? msg.content : "";
-        if (msg.role === "user") {
-          renderedParts.push("[User]\n" + content);
-        } else {
-          hasToolResults = true;
-          const linked = callIndexById.get(msg.tool_call_id);
-          renderedParts.push(formatCallerToolResult({
-            toolCallId: msg.tool_call_id,
-            content,
-            ...(linked ? { callIndex: linked.index, name: linked.name } : {}),
-          }));
-        }
-      }
-      const tail = policy.enabled
-        ? buildToolTailReminder(policy, false)
-        : (hasToolResults ? "\n\n" + buildToolInstruction([], "none") : "");
-      deltaPrompt = renderedParts.join("\n\n") + tail;
-      if (Buffer.byteLength(deltaPrompt, "utf8") <= PROMPT_MAX_BYTES) {
-        canHit = true;
-        prefixHash = hashContinuationPrefix(policyHash, normalizedAll.slice(0, lastAssistantIdx + 1));
-        deltaMessages = [{ role: "user", content: deltaPrompt }];
-      } else {
-        deltaPrompt = null;
-      }
+  const rawDelta = lastAssistantIdx >= 0 ? body.messages.slice(lastAssistantIdx + 1) : body.messages;
+  const deltaRolesSafe = rawDelta.length > 0 && rawDelta.every((m) => m.role === "user" || m.role === "tool");
+
+  if (lastAssistantIdx >= 0 && deltaRolesSafe) {
+    const projected = buildDeltaProjection({ body, built, lastAssistantIdx, rawDelta, policy });
+    if (projected.canHit) {
+      canHit = true;
+      prefixHash = hashContinuationPrefix(policyHash, normalizedAll.slice(0, lastAssistantIdx + 1));
+      deltaMessages = projected.deltaMessages;
+      deltaPrompt = projected.deltaPrompt;
+      deltaImages = projected.deltaImages;
     }
   }
 
@@ -257,6 +318,8 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
     prefixHash,
     deltaMessages,
     deltaPrompt,
+    deltaImages,
+    deltaWire: canHit ? { messages: deltaMessages, images: deltaImages } : null,
     fullPromptChars,
     deltaPromptChars: deltaPrompt ? deltaPrompt.length : 0,
     computeNextPrefixHash(assistantMessage) {
@@ -336,7 +399,9 @@ export class ContinuationCache {
   #bypasses = 0;
   #evictions = 0;
   #savedWireBytes = 0;
+  #retirements = { idle: 0, maxAge: 0, maxTurns: 0 };
   #commitRejections = new Map();
+  #onRetire = null;
 
   constructor(options = undefined) {
     const resolvedLimits = resolvePrefixCacheLimits(options);
@@ -345,6 +410,7 @@ export class ContinuationCache {
       maxAgeMs = DEFAULT_CONTINUATION_MAX_AGE_MS,
       maxTurnsPerConversation = DEFAULT_MAX_TURNS_PER_CONVERSATION,
       now = Date.now,
+      onRetire = null,
     } = options ?? {};
     this.maxEntries = resolvedLimits.maxEntries;
     this.maxEntriesPerOwner = resolvedLimits.maxEntriesPerOwner;
@@ -352,6 +418,7 @@ export class ContinuationCache {
     this.maxAgeMs = maxAgeMs;
     this.maxTurnsPerConversation = maxTurnsPerConversation;
     this.now = now;
+    this.#onRetire = typeof onRetire === "function" ? onRetire : null;
   }
 
   get epoch() {
@@ -384,18 +451,37 @@ export class ContinuationCache {
       .digest("hex");
   }
 
-  #isExpired(entry, now = this.now()) {
-    return (
-      now - entry.lastUsedAt > this.idleTtlMs ||
-      now - entry.createdAt > this.maxAgeMs ||
-      entry.turns >= this.maxTurnsPerConversation
-    );
+  #expiryReason(entry, now = this.now()) {
+    if (entry.turns >= this.maxTurnsPerConversation) return "maxTurns";
+    const idleAt = entry.lastUsedAt + this.idleTtlMs;
+    const maxAgeAt = entry.createdAt + this.maxAgeMs;
+    const idleExpired = now > idleAt;
+    const maxAgeExpired = now > maxAgeAt;
+    if (idleExpired && maxAgeExpired) return idleAt <= maxAgeAt ? "idle" : "maxAge";
+    if (idleExpired) return "idle";
+    if (maxAgeExpired) return "maxAge";
+    return null;
   }
 
-  #deleteEntry(entry, countEviction = false) {
+  #isExpired(entry, now = this.now()) {
+    return this.#expiryReason(entry, now) !== null;
+  }
+
+  #notifyRetire(accountId, conversationId, reason) {
+    if (!this.#onRetire || !accountId || !conversationId) return;
+    if (this.#byConvId.has(conversationId)) return;
+    try {
+      this.#onRetire({ accountId, conversationId, reason });
+    } catch {
+      // Best-effort retire hook must never disrupt cache state transitions.
+    }
+  }
+
+  #deleteEntry(entry, countEviction = false, reason = null, { suppressRetire = false } = {}) {
     const existed = this.#byKey.get(entry.key) === entry;
     if (existed) this.#byKey.delete(entry.key);
-    if (this.#byConvId.get(entry.convId) === entry) this.#byConvId.delete(entry.convId);
+    const removedConvId = this.#byConvId.get(entry.convId) === entry;
+    if (removedConvId) this.#byConvId.delete(entry.convId);
     if (existed) {
       const nextCount = (this.#ownerCounts.get(entry.owner) ?? 1) - 1;
       if (nextCount <= 0) this.#ownerCounts.delete(entry.owner);
@@ -403,12 +489,18 @@ export class ContinuationCache {
       if (countEviction) this.#evictions++;
     }
     entry.alive = false;
+    if (removedConvId && !suppressRetire && reason) {
+      this.#notifyRetire(entry.accountId, entry.convId, reason);
+    }
   }
 
   #purgeExpired(now = this.now()) {
     for (const entry of [...this.#byKey.values()]) {
-      if (!entry.leased && this.#isExpired(entry, now)) {
-        this.#deleteEntry(entry, true);
+      if (entry.leased) continue;
+      const reason = this.#expiryReason(entry, now);
+      if (reason) {
+        this.#retirements[reason]++;
+        this.#deleteEntry(entry, true, "expired");
       }
     }
   }
@@ -417,10 +509,19 @@ export class ContinuationCache {
     for (const entry of this.#byKey.values()) {
       if (entry.leased) continue;
       if (owner !== null && entry.owner !== owner) continue;
-      this.#deleteEntry(entry, true);
+      this.#deleteEntry(entry, true, "evicted");
       return true;
     }
     return false;
+  }
+
+  hasActiveConversation(accountId, convId) {
+    if (typeof convId !== "string" || !convId) return false;
+    const entry = this.#byConvId.get(convId);
+    if (!entry || !entry.alive) return false;
+    if (accountId !== undefined && accountId !== null && entry.accountId !== accountId) return false;
+    if (entry.leased) return true;
+    return !this.#isExpired(entry);
   }
 
   /**
@@ -457,8 +558,10 @@ export class ContinuationCache {
       this.#misses++;
       return null;
     }
-    if (this.#isExpired(entry, now)) {
-      this.#deleteEntry(entry, true);
+    const expiryReason = this.#expiryReason(entry, now);
+    if (expiryReason) {
+      this.#retirements[expiryReason]++;
+      this.#deleteEntry(entry, true, "expired");
       this.#misses++;
       return null;
     }
@@ -501,7 +604,7 @@ export class ContinuationCache {
               : !validHandle(nextConvId, nextContBytes) ? handleRejection(nextConvId, nextContBytes)
               : "conv_mismatch";
           if (entry.alive && entry.generation === generation) {
-            this.#deleteEntry(entry, false);
+            this.#deleteEntry(entry, false, "invalidated");
           }
           if (typeof onReject === "function") onReject(rejectReason);
           return false;
@@ -510,8 +613,14 @@ export class ContinuationCache {
         const nextTurns = entry.turns + 1;
         // Check expiry BEFORE removing old key from #byKey so #deleteEntry
         // accurately decrements #ownerCounts without leaking owner quota.
-        if (commitNow - entry.createdAt > this.maxAgeMs || nextTurns >= this.maxTurnsPerConversation) {
-          this.#deleteEntry(entry, true);
+        const commitExpiry = commitNow - entry.createdAt > this.maxAgeMs
+          ? "maxAge"
+          : nextTurns >= this.maxTurnsPerConversation
+            ? "maxTurns"
+            : null;
+        if (commitExpiry) {
+          this.#retirements[commitExpiry]++;
+          this.#deleteEntry(entry, true, "expired");
           if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
             this.#savedWireBytes += Math.floor(savedWireBytes);
           }
@@ -521,7 +630,7 @@ export class ContinuationCache {
         const nextKey = this.#hmac(owner, partition, nextPrefixHash);
         const collision = this.#byKey.get(nextKey);
         if (collision && collision !== entry) {
-          this.#deleteEntry(collision, true);
+          this.#deleteEntry(collision, true, "replaced");
         }
         this.#byKey.delete(entry.key);
         entry.key = nextKey;
@@ -539,7 +648,7 @@ export class ContinuationCache {
         if (finished) return;
         finished = true;
         if (entry.alive && entry.generation === generation) {
-          this.#deleteEntry(entry, false);
+          this.#deleteEntry(entry, false, "invalidated");
         }
       },
       releaseWithoutCommit: () => {
@@ -553,7 +662,11 @@ export class ContinuationCache {
   }
 
   commitSeed({ owner, partition, accountId, nextPrefixHash, contBytes, convId, enabledEpoch = null, guard = null, onReject = null }) {
+    let deletedExistingConv = null;
     const reject = (reason) => {
+      if (deletedExistingConv) {
+        this.#notifyRetire(deletedExistingConv.accountId, deletedExistingConv.convId, "invalidated");
+      }
       if (typeof onReject === "function") onReject(reason);
       return false;
     };
@@ -571,14 +684,15 @@ export class ContinuationCache {
     const existingConv = this.#byConvId.get(convId);
     if (existingConv) {
       if (existingConv.leased) return reject("conv_leased");
-      this.#deleteEntry(existingConv, false);
+      this.#deleteEntry(existingConv, false, null, { suppressRetire: true });
+      deletedExistingConv = existingConv;
     }
 
     const key = this.#hmac(owner, partition, nextPrefixHash);
     const existingKey = this.#byKey.get(key);
     if (existingKey) {
       if (existingKey.leased) return reject("prefix_leased");
-      this.#deleteEntry(existingKey, false);
+      this.#deleteEntry(existingKey, false, "replaced");
     }
 
     while ((this.#ownerCounts.get(owner) ?? 0) >= this.maxEntriesPerOwner) {
@@ -632,7 +746,7 @@ export class ContinuationCache {
     let removed = 0;
     for (const entry of [...this.#byKey.values()]) {
       if (entry.accountId === accountId) {
-        this.#deleteEntry(entry, true);
+        this.#deleteEntry(entry, true, "account_evicted");
         removed++;
       }
     }
@@ -645,7 +759,7 @@ export class ContinuationCache {
     let removed = 0;
     for (const entry of [...this.#byKey.values()]) {
       if (entry.owner === owner) {
-        this.#deleteEntry(entry, true);
+        this.#deleteEntry(entry, true, "owner_evicted");
         removed++;
       }
     }
@@ -655,10 +769,17 @@ export class ContinuationCache {
   clear() {
     this.#epoch++;
     const removed = this.#byKey.size;
+    const retired = [...this.#byConvId.values()].map((entry) => ({
+      accountId: entry.accountId,
+      convId: entry.convId,
+    }));
     for (const entry of this.#byKey.values()) entry.alive = false;
     this.#byKey.clear();
     this.#byConvId.clear();
     this.#ownerCounts.clear();
+    for (const item of retired) {
+      this.#notifyRetire(item.accountId, item.convId, "clear");
+    }
     return removed;
   }
 
@@ -697,6 +818,7 @@ export class ContinuationCache {
       fallbacks: this.#fallbacks,
       bypasses: this.#bypasses,
       evictions: this.#evictions,
+      retirements: { ...this.#retirements },
       ...(this.#commitRejections.size ? { commitRejections: Object.fromEntries(this.#commitRejections) } : {}),
       savedWireBytes: this.#savedWireBytes,
       ...(byAccount

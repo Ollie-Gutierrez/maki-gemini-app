@@ -14,7 +14,7 @@ import {
   isNativeToolThinkingPromotionAllowed,
   buildCanonicalPrompt,
 } from "../openai-contract.mjs";
-import { attachmentKindForMime, inspectNativeToolReports } from "../../native-wire/robin-current.mjs";
+import { attachmentKindForMime, inspectNativeToolReports, MAX_NATIVE_TOOL_STATUS_REPORTS } from "../../native-wire/robin-current.mjs";
 import { protocolError } from "../tool-protocol.mjs";
 import { decodeNativeSearchMetadata } from "./native-search-metadata.mjs";
 import {
@@ -234,12 +234,12 @@ export async function runNativeSearchDiagnostic({
                     throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
                   }
                 }
-                const reports = inspectNativeToolReports(fields, toolMode, 256 - toolStatusCount);
+                const reports = inspectNativeToolReports(fields, toolMode, MAX_NATIVE_TOOL_STATUS_REPORTS - toolStatusCount);
                 toolStatusCount += reports.count;
                 otherToolStatusCount += reports.unexpected;
                 if (failFastUnexpectedTool && reports.unexpected > 0) {
                   try { turn.cancel?.(); } catch {}
-                  throw Object.assign(new Error(), { code: "UNSUPPORTED_NATIVE_TOOL_REPORT" });
+                  throw Object.assign(new Error(), { code: "UNSUPPORTED_NATIVE_TOOL_REPORT", nativeToolTurn: true });
                 }
                 for (const event of reports.events) matchedToolEvents.push({ frameIndex: frameCount, ...event });
                 const model = one(fields, 1);
@@ -523,10 +523,15 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
         : report.errorCode === "ACCOUNT_LOGIN_REQUIRED" ? 401
         : report.errorCode === "NATIVE_PERMISSION_OR_AUTH" ? 403 : 502;
     const error = protocolError(report.errorCode, status);
+    if (report.errorCode === "UNSUPPORTED_NATIVE_TOOL_REPORT" || report.errorCode === "UNSUPPORTED_NATIVE_TOOL_EVENT") {
+      error.nativeToolTurn = true;
+    }
     if (report.nativeEvidence) error.nativeEvidence = report.nativeEvidence;
     throw attachYoutubeCleanupEvidence(error);
   }
-  if (report.otherToolStatusCount) throw attachYoutubeCleanupEvidence(protocolError("UNSUPPORTED_NATIVE_TOOL_REPORT", 502));
+  if (report.otherToolStatusCount) {
+    throw attachYoutubeCleanupEvidence(Object.assign(protocolError("UNSUPPORTED_NATIVE_TOOL_REPORT", 502), { nativeToolTurn: true }));
+  }
   const isAutoSearch = !isYoutube && body.native_search === "auto";
   const hasAmbiguousGoogleTrace =
     report.googleToolStatusCount > 0 ||
