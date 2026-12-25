@@ -6,7 +6,6 @@ import { TextDecoder } from 'node:util';
 import zlib from 'node:zlib';
 
 export const NATIVE_VERSION = '1.159.4.1815';
-export const GATEWAY_USER_AGENT = 'node';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 function text(value) {
   if (typeof value !== 'string') throw new TypeError('Expected string');
@@ -245,7 +244,8 @@ function expectedInvocation(mode, toolId, final) {
     default: return false;
   }
 }
-export function inspectNativeToolReports(fields, mode = null, remaining = 256, { saved = false, hasImage = false } = {}) {
+export const MAX_NATIVE_TOOL_STATUS_REPORTS = 256;
+export function inspectNativeToolReports(fields, mode = null, remaining = MAX_NATIVE_TOOL_STATUS_REPORTS, { saved = false, hasImage = false } = {}) {
   const progressField = saved ? 5 : 6, finalField = saved ? 6 : 8;
   const events = [];
   let count = 0, unexpected = 0;
