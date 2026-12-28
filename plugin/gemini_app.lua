@@ -24,11 +24,9 @@ local URL_WAIT_ROUNDS = 100
 local POLL_MS = 100
 local WAIT_MS = 600000
 local MODELS = {
-  { prefixes = { "gemini-neon" }, tier = "strong", context_window = 512000 },
-  { prefixes = { "gemini-carbon" }, tier = "strong", context_window = 512000 },
-  { prefixes = { "gemini-helium-low" }, tier = "weak", context_window = 128000 },
+  { prefixes = { "gemini-neon" }, tier = "strong", context_window = 256000 },
+  { prefixes = { "gemini-carbon" }, tier = "strong", context_window = 256000 },
   { prefixes = { "gemini-helium" }, tier = "medium", context_window = 256000 },
-  { prefixes = { "gemini-flash-lite" }, tier = "weak", context_window = 128000 },
 }
 
 -- A deliberate failure reaches the user as its message alone, where a raised
@@ -360,7 +358,7 @@ maki.provider.register({
   family = "gemini",
   base_url = GATEWAY_URL,
   default_model = "gemini-neon",
-  context_window = 512000,
+  context_window = 256000,
   max_output_tokens = 16384,
   models = MODELS,
   auth = auth,
