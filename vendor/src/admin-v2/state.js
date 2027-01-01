@@ -16,7 +16,7 @@ const createRequestFilters = (size = 10) => ({ query: '', status: '', model: '',
 const S = {
   lang: savedLang === 'zh-CN' ? 'zh-CN' : /^(zh|zh-HK)$/.test(savedLang) ? 'zh-HK' : 'en',
   theme: pref('gemini_theme') === 'light' ? 'light' : 'dark',
-  authenticated: false, authRequired: true, checkingSession: !DEMO, csrf: '', epoch: 0, routeEpoch: 0, overview: null, accounts: null, keys: null,
+  authenticated: false, authRequired: true, checkingSession: !DEMO, csrf: '', epoch: 0, routeEpoch: 0, overview: null, accounts: null, keys: null, keyAccounts: null,
   demoScenario: 'sample', demoFault: false,
   settings: null, draft: null, diagnostics: null, diagnosticsAt: null, diagnosticsBusy: false, lastLoaded: null, error: '', loading: false,
   route: 'accounts', auto: pref('gemini_quota_auto') !== 'false', timer: null, nextAuto: 0, bulkJob: null, bulkBusy: false, bulkError: '', bulkPoll: null, accountQuery: '', accountStatus: '', accountAttention: false, sessionQuery: '',
@@ -25,7 +25,7 @@ const S = {
   settingsBusy: false, settingsError: '', settingsSaved: false, loginError: '',
   configCopied: false, lastInspectedRequestId: '', accountNotice: '', loginAcceptTerms: false,
   enterRoute: true, pendingRouteFocus: false, deepLink: {}, diagnosticsOpen: false, capabilitiesOpen: false, folds: {}, accountCategory: '',
-  accountQuickFilter: '', accountPlan: '', accountGroupByPlan: pref('gemini_account_group_plan') !== 'false', accountSort: ['usage_asc', 'usage_desc', 'name'].includes(pref('gemini_account_sort')) ? pref('gemini_account_sort') : 'default', selectedAccountId: '', pendingAccountLookup: '', preset: 'codex', drawerReturnFocus: null,
+  accountQuickFilter: '', accountPlan: '', accountGroupByPlan: pref('gemini_account_group_plan') !== 'false', accountSort: ['priority_desc', 'usage_asc', 'usage_desc', 'name'].includes(pref('gemini_account_sort')) ? pref('gemini_account_sort') : 'default', selectedAccountId: '', pendingAccountLookup: '', preset: 'codex', drawerReturnFocus: null,
   prefixCache: null, prefixCacheBusy: false, prefixCacheError: '',
   starPromptDismissed: pref('gemini_star_prompt_dismissed') === '1',
 };
@@ -52,6 +52,7 @@ const hooks = {
   addAccount: () => {},
   signInControls: () => null,
   createKey: () => {},
+  editKey: () => {},
   revokeKey: () => {},
   scheduleRefresh: () => {},
   maybeAutoRefresh: () => {},
@@ -255,6 +256,7 @@ function mcpEndpointEnabled() { return (S.settings?.mcpEnabled ?? S.overview?.se
 
 const accountName = id => (S.accounts || S.overview?.accounts || []).find(a => a.id === id)?.label || id || '—';
 const accountDisplayName = a => a.label || a.id || L('Unnamed account', '未命名帳戶');
+const accountPriorityValue = a => Number.isSafeInteger(a?.priority) ? a.priority : 0;
 function accountCoolingDown(a) {
   if (!a || a.enabled === false) return false;
   if (a.status === 'cooldown') return true;
@@ -446,6 +448,10 @@ function safeError(error) {
     INVALID_RESPONSE: L('The server returned an unexpected response. No success was assumed.', '伺服器回傳非預期的回應，未有當作成功。'),
     KEY_SECRET_UNAVAILABLE: L('This key was created in an earlier version that stored only a hash. Create a new key to enable copying.', '此金鑰由只儲存雜湊值的舊版建立。請建立新金鑰以支援隨時複製。'),
     KEY_NOT_FOUND: L('This API key is no longer active.', '此 API 金鑰已失效或已被撤銷。'),
+    UNKNOWN_ACCOUNT_IDS: L('One or more selected accounts no longer exist. Untick unknown accounts, or close this and refresh the list.', '部分所選帳戶已不存在。請取消勾選未知帳戶，或關閉此視窗並重新整理清單。', '部分所选账户已不存在。请取消勾选未知账户，或关闭此窗口并刷新列表。'),
+    INVALID_ROUTING_ACCOUNT_IDS: L('The account selection was not valid. Nothing was changed.', '帳戶選擇無效，未作任何變更。', '账户选择无效，未作任何更改。'),
+    INVALID_ACCOUNT_PRIORITY: L('Routing priority must be a whole number from -100 to 100.', '路由優先級必須為 -100 至 100 的整數。', '路由优先级必须为 -100 至 100 的整数。'),
+    INVALID_KEY_UPDATE: L('There was nothing to change on this API key.', '此 API 金鑰沒有可更新的內容。', '此 API 密钥没有可更新的内容。'),
     MCP_DISABLED: L('The MCP endpoint (POST /mcp) is disabled in Settings.', 'MCP 端點（POST /mcp）已在設定中停用。'),
     NATIVE_YOUTUBE_DISABLED: L('Native YouTube analysis (native_youtube) is disabled in Settings.', '原生 YouTube 影片分析（native_youtube）已在設定中停用。'),
     LIVE_VALIDATION_LOCKED: L('Failover and automatic recovery are locked OFF while GATEWAY_LIVE_VALIDATION=1 is active. Restart without it to enable them.', '目前處於即時驗證模式（GATEWAY_LIVE_VALIDATION=1），故障轉移與自動恢復已鎖定關閉，請移除該環境變數並重啟。', '当前处于实时验证模式（GATEWAY_LIVE_VALIDATION=1），故障转移与自动恢复已锁定关闭，请移除该环境变量并重启。'),
@@ -517,10 +523,13 @@ async function api(path, { method = 'GET', data, signal, onResponse } = {}) {
 }
 
 function closeDialog() {
-  const dialog = $('action-dialog'); const focus = D.returnFocus;
-  D.generation++; D.busy = false; D.cleanup?.(); D.cleanup = null; clearTimeout(toast.dialogTimer);
-  if (dialog.open) dialog.close(); dialog.replaceChildren();
-  if (focus && focus !== document.body && focus.isConnected && !focus.disabled && focus.getClientRects?.().length) focus.focus({ preventScroll: true }); else if (D.returnSelector && [...document.querySelectorAll(D.returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(D.returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : $('main'))?.focus({ preventScroll: true });
+  const dialog = $('action-dialog');
+  const wasOpen = Boolean(dialog.open);
+  const focus = D.returnFocus, returnSelector = D.returnSelector;
+  D.generation++; D.busy = false; D.returnFocus = null; D.returnSelector = null; D.cleanup?.(); D.cleanup = null; clearTimeout(toast.dialogTimer);
+  if (wasOpen) dialog.close(); dialog.replaceChildren();
+  if (!wasOpen) return;
+  if (focus && focus !== document.body && focus.isConnected && !focus.disabled && focus.getClientRects?.().length) focus.focus({ preventScroll: true }); else if (returnSelector && [...document.querySelectorAll(returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : $('main'))?.focus({ preventScroll: true });
 }
 $('action-dialog').addEventListener('cancel', event => { event.preventDefault(); if (!D.busy) closeDialog(); });
 function openDialog(title, description, content, onSubmit, submitText = t('confirm'), danger = false) {
@@ -704,6 +713,7 @@ export {
   mcpEndpointEnabled,
   accountName,
   accountDisplayName,
+  accountPriorityValue,
   accountCoolingDown,
   accountAuthBroken,
   accountNeedsSignIn,
