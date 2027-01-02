@@ -4,7 +4,7 @@ import { isVerifiedEmptyResponse } from './output-recovery.mjs';
 import { isExplicitQuotaFailure } from './quota-failover.mjs';
 export const TOOL_ERRORS = new Set(['MALFORMED_TOOL_CALL', 'INVALID_TOOL_JSON', 'TRUNCATED_TOOL_CALL', 'INVALID_TOOL_CALL',
   'INVALID_TOOL_ARGUMENTS', 'UNDECLARED_TOOL', 'TOOL_ARGUMENT_SCHEMA_MISMATCH', 'TOOL_CHOICE_NOT_SATISFIED',
-  'TOOL_CHOICE_MISMATCH', 'TOOL_CALL_NOT_ALLOWED', 'PARALLEL_TOOL_CALLS_DISABLED']);
+  'TOOL_CHOICE_MISMATCH', 'TOOL_CALL_NOT_ALLOWED', 'PARALLEL_TOOL_CALLS_DISABLED', 'TOOL_CALL_LIMIT']);
 export const DEFAULT_MAX_TOOL_RECOVERY_RETRIES = 2;
 export const DEFAULT_MAX_GENERAL_RECOVERY_RETRIES = 1;
 export const NON_TRANSPORT_RECOVERY_KINDS = Object.freeze(new Set([
@@ -55,7 +55,9 @@ export function toolRecoveryInstruction(code, reason = null) {
       ? (JSON_REASON_HINTS[reason] ?? ' The previous tool_call block failed strict JSON parsing: double-escape all backslashes (\\\\) and quotes (\\") inside shell/code strings, use \\n instead of raw newlines inside strings, avoid trailing commas, and never put multiple JSON objects inside one tool_call fence (use a separate ```tool_call block per call).')
       : (code === 'MALFORMED_TOOL_CALL' && reason === 'hallucinated_caller_result')
         ? ' The previous attempt echoed a synthetic [Caller tool result] transcript block instead of answering or invoking a tool: never emit [Caller tool result]; either answer the user directly or emit a real ```tool_call block.'
-        : '';
+        : code === 'TOOL_CALL_LIMIT'
+          ? ' The previous attempt emitted more than 32 tool_call blocks in a single turn (TOOL_CALL_LIMIT): emit at most 32 tool_call blocks in this turn and wait for their results before requesting more.'
+          : '';
     return '[Gateway automatic recovery: regenerate this turn; the previous response was not delivered and no caller tool was executed.]\n' +
       'Answer the latest user request using the complete history. If a tool is needed and permitted, emit a complete tool_call block with exactly the keys "name" and "arguments" as valid JSON. Emit one strict JSON object per tool_call block with properly escaped strings (no raw newlines, invalid escapes, or trailing commas).' +
       jsonHint +
@@ -87,9 +89,35 @@ export function automaticRecoveryKind(error, model, { allowAutoModel: _allowAuto
     }
     return null;
   }
-  if (!e || ![502, 503].includes(error?.status) || e.nativeRefusalPresent === true ||
-      (!isAuto && ((e.fallback !== undefined && e.fallback !== 0) || (e.downgradeReason !== undefined && e.downgradeReason !== 0)))) return null;
-  if (!isAuto && e.observedMode !== null && e.observedMode !== undefined && e.observedMode !== 0 && e.observedMode !== expected) return null;
+  const modeAndDowngradeClean =
+    Boolean(e) &&
+    e.nativeRefusalPresent !== true &&
+    (isAuto || (
+      (e.fallback === undefined || e.fallback === 0) &&
+      (e.downgradeReason === undefined || e.downgradeReason === 0) &&
+      (e.observedMode === null || e.observedMode === undefined || e.observedMode === 0 || e.observedMode === expected)
+    ));
+  // Zero-progress connect/read timeout (504 NATIVE_TURN_TIMEOUT) before any text,
+  // thinking, or tool status arrived may fail over once as a transport failure,
+  // provided the request-level deadline has not already expired.
+  if (
+    error?.code === 'NATIVE_TURN_TIMEOUT' &&
+    error?.status === 504 &&
+    error?.requestDeadlineExceeded !== true &&
+    error?.turnDeadlineExceeded !== true &&
+    error?.hadGenerationProgress === false &&
+    modeAndDowngradeClean &&
+    ['open', 'read'].includes(e.phase) &&
+    (e.upstreamHttpStatus === null || e.upstreamHttpStatus === 200) &&
+    (e.grpcStatus === null || e.grpcStatus === 0) &&
+    !(e.nativeTextBytes > 0) &&
+    !(e.nativeThoughtBytes > 0) &&
+    !(e.nativeShareableTextBytes > 0) &&
+    e.nativeStructuredOutputPresent !== true
+  ) {
+    return 'transport';
+  }
+  if (!modeAndDowngradeClean || ![502, 503].includes(error?.status)) return null;
   if (error.code === 'NATIVE_UPSTREAM_UNAVAILABLE' && error.status === 503 &&
       ['open', 'read', 'decode', 'end'].includes(e.phase) &&
       ((e.upstreamHttpStatus === 503 && (e.grpcStatus === null || e.grpcStatus === 0 || e.grpcStatus === 14)) ||
