@@ -2,7 +2,8 @@ import { acceptGoogleMainTerms, termsFailureCode, safeTerms, safeTermsEvidence }
 import { fetchGoogleUsageInfo } from "./quota-transport.mjs";
 import { decodeUsageInfo, safeQuota, quotaFailureCode, mergeQuotaObservation } from "./quota.mjs";
 import {
-  fetchGoogleHistory, updateGoogleHistory, fetchGoogleMemory, updateGoogleMemory, fetchGoogleSubscription,
+  fetchGoogleHistory, updateGoogleHistory, fetchGoogleMemory, updateGoogleMemory,
+  fetchGoogleWatermark, updateGoogleWatermark, fetchGoogleSubscription,
 } from "./subscription-transport.mjs";
 import { decodeSubscription, safeSubscription, subscriptionFailureCode } from "./subscription.mjs";
 import crypto from "node:crypto";
@@ -11,6 +12,7 @@ import {
   refreshNativeCredential,
 } from "../../native-wire/oauth-loopback.mjs";
 import { fault } from "./state.mjs";
+import { normalizeAccountPriority } from "./routing-policy.mjs";
 import { ensureConnectAttemptTimeout } from "./native-transport.mjs";
 import { identifyGoogleAccount, validateIdentity } from "./oauth-identity.mjs";
 import {
@@ -35,6 +37,7 @@ export class Accounts {
   #subscriptionEntries = new Map();
   #historyChecks = new WeakMap();
   #memoryChecks = new WeakMap();
+  #watermarkChecks = new WeakMap();
   #clientInstanceIds = new Map();
   constructor(
     store,
@@ -51,6 +54,8 @@ export class Accounts {
       historyUpdate = updateGoogleHistory,
       memoryFetch = fetchGoogleMemory,
       memoryUpdate = updateGoogleMemory,
+      watermarkFetch = fetchGoogleWatermark,
+      watermarkUpdate = updateGoogleWatermark,
       termsAccept = acceptGoogleMainTerms,
       termsTimeoutMs = 35000,
       refreshRetryDelayMs = 150,
@@ -71,6 +76,8 @@ export class Accounts {
     this.historyUpdate = historyUpdate;
     this.memoryFetch = memoryFetch;
     this.memoryUpdate = memoryUpdate;
+    this.watermarkFetch = watermarkFetch;
+    this.watermarkUpdate = watermarkUpdate;
     this.subscriptionPending = new Map();
     this.subscriptionAttempts = new Map();
     this.subscriptionControllers = new Map();
@@ -183,6 +190,7 @@ export class Accounts {
       id: a.id,
       label: a.label,
       enabled: a.enabled,
+      priority: normalizeAccountPriority(a.priority),
       status: !a.enabled
         ? "disabled"
         : (a.status ?? (a.refreshToken ? "ready" : "login_required")),
@@ -622,25 +630,21 @@ export class Accounts {
   }
   update(id, input) {
     const a = this.record(id);
-    if (
-      !input ||
-      typeof input !== "object" ||
-      Array.isArray(input) ||
-      Object.keys(input).some((k) => !["label", "enabled"].includes(k))
-    )
+    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some((k) => !["label", "enabled", "priority"].includes(k)))
       throw fault("INVALID_ACCOUNT_UPDATE");
-    if (input.enabled !== undefined && typeof input.enabled !== "boolean")
-      throw fault("INVALID_ACCOUNT_UPDATE");
-    if (
-      input.label !== undefined &&
-      (typeof input.label !== "string" ||
-        !input.label.trim() ||
-        input.label.length > 80)
-    )
+    if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw fault("INVALID_ACCOUNT_UPDATE");
+    if (input.label !== undefined && (typeof input.label !== "string" || !input.label.trim() || input.label.length > 80))
       throw fault("INVALID_ACCOUNT_LABEL");
+    const hasPriority = Object.hasOwn(input, "priority") && input.priority !== undefined;
+    const priority = hasPriority ? normalizeAccountPriority(input.priority, { allowNull: true }) : null;
+    const prev = { enabled: a.enabled, label: a.label, hasPriority: Object.hasOwn(a, "priority"), priority: a.priority };
     if (input.enabled !== undefined) a.enabled = input.enabled;
     if (input.label !== undefined) a.label = input.label.trim();
-    this.store.save();
+    if (hasPriority) { if (priority === 0) delete a.priority; else a.priority = priority; }
+    try { this.store.save(); } catch (err) {
+      if (!err?.stateCommitted) { a.enabled = prev.enabled; a.label = prev.label; if (prev.hasPriority) a.priority = prev.priority; else delete a.priority; }
+      throw err;
+    }
   }
   getClientInstanceId(id) {
     if (typeof id !== "string" || !id) return null;
@@ -661,6 +665,12 @@ export class Accounts {
     this.store.data.accounts = this.store.data.accounts.filter(
       (a) => a.id !== id,
     );
+    // Keep emptied lists as [] (deny all) so account removal never widens a restricted key.
+    for (const key of this.store.data.keys) {
+      if (Array.isArray(key.allowedAccountIds)) {
+        key.allowedAccountIds = key.allowedAccountIds.filter((a) => a !== id);
+      }
+    }
     this.access.delete(id);
     this.#clientInstanceIds.delete(id);
     this.store.save();
@@ -724,90 +734,44 @@ export class Accounts {
     this.#trackBackground(task);
     return this.#awaitSingleFlight(entry, signal, 'QUOTA_CANCELLED');
   }
-  // Read-only diagnostic check for bard_activity_enabled (no chat contents, no writes).
-  async checkHistory(id, { signal } = {}) {
+  async #checkPreference(id, { code, checks, fetchFn, signal } = {}) {
     const account = this.record(id);
     if (!account.enabled) throw fault('ACCOUNT_DISABLED', 409);
     if (!account.refreshToken || account.status === 'auth_error') throw fault('ACCOUNT_LOGIN_REQUIRED', 401);
     const deadline = AbortSignal.timeout(15000);
     const stop = AbortSignal.any([this.shutdownController.signal, deadline, ...(signal ? [signal] : [])]);
-    const cancelled = () => deadline.aborted ? fault('HISTORY_CHECK_TIMEOUT', 504) : fault('HISTORY_CHECK_CANCELLED', 499);
+    const cancelled = () => deadline.aborted ? fault(`${code}_CHECK_TIMEOUT`, 504) : fault(`${code}_CHECK_CANCELLED`, 499);
     const valid = () => !stop.aborted && account.enabled && this.store.data.accounts.includes(account);
     if (!valid()) throw cancelled();
-    const previous = this.#historyChecks.get(account);
+    const previous = checks.get(account);
     if (previous?.busy) throw fault('PREFERENCE_BUSY', 409);
     const now = this.now();
-    if (now - (previous?.last ?? -Infinity) < 30000) throw fault('HISTORY_CHECK_THROTTLED', 429);
+    if (now - (previous?.last ?? -Infinity) < 30000) throw fault(`${code}_CHECK_THROTTLED`, 429);
     const check = { busy: true, last: now };
-    this.#historyChecks.set(account, check);
+    checks.set(account, check);
     const bounded = task => this.#raceShutdown(this.#trackBackground(task), cancelled, stop);
     try {
       const token = await this.#raceShutdown(this.getValidAccessToken(id), cancelled, stop);
       if (!valid()) throw cancelled();
-      const enabled = await bounded(this.historyFetch(token, { signal: stop }));
+      const enabled = await bounded(fetchFn(token, { signal: stop }));
       if (!valid()) throw cancelled();
       return { enabled: typeof enabled === 'boolean' ? enabled : null, checkedAt: new Date(this.now()).toISOString() };
     } catch (error) {
       if (!valid()) throw cancelled();
-      if (error?.status === 504) throw fault('HISTORY_CHECK_TIMEOUT', 504);
-      throw fault('HISTORY_CHECK_FAILED', error?.status === 429 ? 429 : 502);
+      if (error?.status === 504) throw fault(`${code}_CHECK_TIMEOUT`, 504);
+      throw fault(`${code}_CHECK_FAILED`, error?.status === 429 ? 429 : 502);
     } finally {
       check.busy = false;
     }
   }
-  // Read-only check for enable_personal_context_gemini (field 78, Gemini App Memory switch).
-  async checkMemory(id, { signal } = {}) {
-    const account = this.record(id);
-    if (!account.enabled) throw fault('ACCOUNT_DISABLED', 409);
-    if (!account.refreshToken || account.status === 'auth_error') throw fault('ACCOUNT_LOGIN_REQUIRED', 401);
-    const deadline = AbortSignal.timeout(15000);
-    const stop = AbortSignal.any([this.shutdownController.signal, deadline, ...(signal ? [signal] : [])]);
-    const cancelled = () => deadline.aborted ? fault('MEMORY_CHECK_TIMEOUT', 504) : fault('MEMORY_CHECK_CANCELLED', 499);
-    const valid = () => !stop.aborted && account.enabled && this.store.data.accounts.includes(account);
-    if (!valid()) throw cancelled();
-    const previous = this.#memoryChecks.get(account);
-    if (previous?.busy) throw fault('PREFERENCE_BUSY', 409);
-    const now = this.now();
-    if (now - (previous?.last ?? -Infinity) < 30000) throw fault('MEMORY_CHECK_THROTTLED', 429);
-    const check = { busy: true, last: now };
-    this.#memoryChecks.set(account, check);
-    const bounded = task => this.#raceShutdown(this.#trackBackground(task), cancelled, stop);
-    try {
-      const token = await this.#raceShutdown(this.getValidAccessToken(id), cancelled, stop);
-      if (!valid()) throw cancelled();
-      const enabled = await bounded(this.memoryFetch(token, { signal: stop }));
-      if (!valid()) throw cancelled();
-      return { enabled: typeof enabled === 'boolean' ? enabled : null, checkedAt: new Date(this.now()).toISOString() };
-    } catch (error) {
-      if (!valid()) throw cancelled();
-      if (error?.status === 504) throw fault('MEMORY_CHECK_TIMEOUT', 504);
-      throw fault('MEMORY_CHECK_FAILED', error?.status === 429 ? 429 : 502);
-    } finally {
-      check.busy = false;
-    }
-  }
-  // Explicit confirmed write + read-back verification for bard_activity_enabled (field 5)
-  // and enable_personal_context_gemini (field 78).
-  updateHistory(id, options = {}) {
-    return this.#updatePreference(id, {
-      code: 'HISTORY',
-      confirmError: 'HISTORY_CONFIRMATION_REQUIRED',
-      checks: this.#historyChecks,
-      fetchFn: this.historyFetch,
-      updateFn: this.historyUpdate,
-      ...options,
-    });
-  }
-  updateMemory(id, options = {}) {
-    return this.#updatePreference(id, {
-      code: 'MEMORY',
-      confirmError: 'MEMORY_CONFIRMATION_REQUIRED',
-      checks: this.#memoryChecks,
-      fetchFn: this.memoryFetch,
-      updateFn: this.memoryUpdate,
-      ...options,
-    });
-  }
+  // Read-only diagnostic checks and explicit confirmed writes + read-back verification for:
+  // bard_activity_enabled (field 5), enable_personal_context_gemini (field 78), enable_visible_watermark (field 185).
+  checkHistory(id, { signal } = {}) { return this.#checkPreference(id, { code: 'HISTORY', checks: this.#historyChecks, fetchFn: this.historyFetch, signal }); }
+  checkMemory(id, { signal } = {}) { return this.#checkPreference(id, { code: 'MEMORY', checks: this.#memoryChecks, fetchFn: this.memoryFetch, signal }); }
+  checkWatermark(id, { signal } = {}) { return this.#checkPreference(id, { code: 'WATERMARK', checks: this.#watermarkChecks, fetchFn: this.watermarkFetch, signal }); }
+  updateHistory(id, options = {}) { return this.#updatePreference(id, { code: 'HISTORY', confirmError: 'HISTORY_CONFIRMATION_REQUIRED', checks: this.#historyChecks, fetchFn: this.historyFetch, updateFn: this.historyUpdate, ...options }); }
+  updateMemory(id, options = {}) { return this.#updatePreference(id, { code: 'MEMORY', confirmError: 'MEMORY_CONFIRMATION_REQUIRED', checks: this.#memoryChecks, fetchFn: this.memoryFetch, updateFn: this.memoryUpdate, ...options }); }
+  updateWatermark(id, options = {}) { return this.#updatePreference(id, { code: 'WATERMARK', confirmError: 'WATERMARK_CONFIRMATION_REQUIRED', checks: this.#watermarkChecks, fetchFn: this.watermarkFetch, updateFn: this.watermarkUpdate, ...options }); }
   async #updatePreference(id, { code, confirmError, checks, fetchFn, updateFn, enabled, confirmed, signal, onDispatch } = {}) {
     if (typeof enabled !== 'boolean') throw fault(`INVALID_${code}_SETTING`, 400);
     if (confirmed !== true) throw fault(confirmError, 400);

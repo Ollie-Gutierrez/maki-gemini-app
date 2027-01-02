@@ -69,8 +69,8 @@ function makeDemo() {
   });
   const accounts = [
     {
-      id: 'acct_primary', label: 'Primary workspace', enabled: true, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(12), inFlight: STATIC_DEMO ? 1 : 2, requests: 1842, successes: STATIC_DEMO ? 1833 : 1832, failures: 8,
-      demoHistory: true, demoMemory: false,
+      id: 'acct_primary', label: 'Primary workspace', enabled: true, priority: 0, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(12), inFlight: STATIC_DEMO ? 1 : 2, requests: 1842, successes: STATIC_DEMO ? 1833 : 1832, failures: 8,
+      demoHistory: true, demoMemory: false, demoWatermark: false,
       quota: STATIC_DEMO ? demoUsage(0) : { source: 'unknown', remainingPercent: null, updatedAt: null },
       subscription: { source: 'official', status: 'ok', tier: 'pro', updatedAt: ago(600) },
       ...(STATIC_DEMO ? { terms: { status: 'accepted', acceptedAt: ago(86400), version: 1 } } : {}),
@@ -82,8 +82,8 @@ function makeDemo() {
       },
     },
     {
-      id: 'acct_secondary', label: 'Secondary workspace', enabled: true, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(38), inFlight: 1, requests: 946, successes: 941, failures: 4,
-      demoHistory: true, demoMemory: false,
+      id: 'acct_secondary', label: 'Secondary workspace', enabled: true, priority: 0, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(38), inFlight: 1, requests: 946, successes: 941, failures: 4,
+      demoHistory: true, demoMemory: false, demoWatermark: false,
       quota: STATIC_DEMO ? demoUsage(1) : { source: 'unknown', remainingPercent: null, updatedAt: null },
       subscription: { source: 'official', status: 'ok', tier: 'pro', updatedAt: ago(480) },
       terms: { status: 'accepted', acceptedAt: ago(86400), version: 1 },
@@ -95,8 +95,8 @@ function makeDemo() {
       },
     },
     {
-      id: 'acct_reserve', label: 'Reserve account', enabled: true, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(280), inFlight: 0, requests: 218, successes: 212, failures: 6,
-      demoHistory: true, demoMemory: false,
+      id: 'acct_reserve', label: 'Reserve account', enabled: true, priority: -10, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(280), inFlight: 0, requests: 218, successes: 212, failures: 6,
+      demoHistory: true, demoMemory: false, demoWatermark: true,
       quota: STATIC_DEMO ? demoUsage(2) : { source: 'unknown', remainingPercent: null, updatedAt: null },
       subscription: { source: 'official', status: 'ok', tier: 'plus', updatedAt: ago(900) },
       terms: { status: 'accepted', acceptedAt: ago(86400), version: 1 },
@@ -109,7 +109,7 @@ function makeDemo() {
       },
     },
     {
-      id: 'acct_reconnect', label: 'Reconnect needed', enabled: false, status: 'login_required', authenticationStatus: 'login_required', cooldownUntil: null, lastUsedAt: ago(86400), inFlight: 0, requests: 126, successes: 124, failures: 2,
+      id: 'acct_reconnect', label: 'Reconnect needed', enabled: false, priority: 0, status: 'login_required', authenticationStatus: 'login_required', cooldownUntil: null, lastUsedAt: ago(86400), inFlight: 0, requests: 126, successes: 124, failures: 2,
       quota: { source: 'unknown', remainingPercent: null, updatedAt: null },
       subscription: { source: 'unknown', status: 'unknown', tier: 'unknown', updatedAt: null },
       modelTelemetry: {
@@ -143,7 +143,7 @@ function makeDemo() {
         { accountId: 'acct_reconnect', entries: 0, available: 0, leased: 0, turns: 0 },
       ],
     },
-    keys: [{ id: 'key_demo_client', label: 'Development client', secret: 'DEMO_ONLY_CLIENT_KEY_9f2b', preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: ago(1250), lastUsedAt: ago(12), revokedAt: null }, { id: 'key_demo_automation', label: 'Local automation', secret: 'DEMO_ONLY_AUTOMATION_KEY_4c8a', preview: 'DEMO_O••••••4c8a', copyable: true, createdAt: ago(86400), lastUsedAt: ago(76), revokedAt: null }, { id: 'key_demo_retired', label: 'Retired test client', preview: null, copyable: false, createdAt: ago(172800), lastUsedAt: ago(86400), revokedAt: ago(7200) }],
+    keys: [{ id: 'key_demo_client', label: 'Development client', secret: 'DEMO_ONLY_CLIENT_KEY_9f2b', preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: ago(1250), lastUsedAt: ago(12), revokedAt: null, allowedAccountIds: null }, { id: 'key_demo_automation', label: 'Local automation', secret: 'DEMO_ONLY_AUTOMATION_KEY_4c8a', preview: 'DEMO_O••••••4c8a', copyable: true, createdAt: ago(86400), lastUsedAt: ago(76), revokedAt: null, allowedAccountIds: ['acct_reserve', 'acct_secondary'] }, { id: 'key_demo_retired', label: 'Retired test client', preview: null, copyable: false, createdAt: ago(172800), lastUsedAt: ago(86400), revokedAt: ago(7200), allowedAccountIds: null }],
   });
 }
 const demo = DEMO ? makeDemo() : null;
@@ -164,7 +164,13 @@ function setDemoScenario(value) {
   if (value === 'quota') fixture.accounts.forEach((a, i) => { a.quota = demoUsage(i); });
   syncDemoState(fixture);
   Object.keys(demo).forEach(key => delete demo[key]); Object.assign(demo, fixture);
-  S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.diagnosticsAt = null; S.diagnosticsOpen = false; S.diagnosticsBusy = false; S.prefixCache = null; S.prefixCacheBusy = false; S.prefixCacheError = ''; S.settingsError = ''; S.settingsSaved = false; S.output = ''; S.testError = ''; hooks.refresh();
+  S.keys = null; S.keyAccounts = null; S.settings = null; S.draft = null; S.diagnostics = null; S.diagnosticsAt = null; S.diagnosticsOpen = false; S.diagnosticsBusy = false; S.prefixCache = null; S.prefixCacheBusy = false; S.prefixCacheError = ''; S.settingsError = ''; S.settingsSaved = false; S.output = ''; S.testError = ''; hooks.refresh();
+}
+function demoAllowedAccountIds(ids) {
+  if (ids === undefined || ids === null) return null;
+  if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw { code: 'INVALID_ROUTING_ACCOUNT_IDS', status: 400 };
+  if (ids.some(id => !demo.accounts.some(a => a.id === id))) throw { code: 'UNKNOWN_ACCOUNT_IDS', status: 400 };
+  return [...new Set(ids)].sort();
 }
 async function demoApi(path, method, data) {
   await new Promise(resolve => setTimeout(resolve, 180));
@@ -244,20 +250,37 @@ async function demoApi(path, method, data) {
     const a = demo.accounts.find(a => a.id === id);
     if (!a) throw { code: 'ACCOUNT_NOT_FOUND', status: 404 };
     if (method === 'PATCH') {
-      Object.assign(a, data);
-      if (typeof data?.enabled === 'boolean') a.status = data.enabled ? (a.authenticationStatus === 'auth_error' ? 'auth_error' : a.authenticationStatus === 'signed_in' ? 'ready' : 'login_required') : 'disabled';
+      const next = { ...data };
+      if (Object.hasOwn(next, 'priority')) {
+        if (next.priority === null) next.priority = 0;
+        else if (typeof next.priority !== 'number' || !Number.isSafeInteger(next.priority) || next.priority < -100 || next.priority > 100)
+          throw { code: 'INVALID_ACCOUNT_PRIORITY', status: 400 };
+      }
+      Object.assign(a, next);
+      if (typeof next?.enabled === 'boolean') a.status = next.enabled ? (a.authenticationStatus === 'auth_error' ? 'auth_error' : a.authenticationStatus === 'signed_in' ? 'ready' : 'login_required') : 'disabled';
       syncDemoState();
       audit('account.updated', id);
     } else if (method === 'DELETE') {
       demo.accounts = demo.accounts.filter(a => a.id !== id);
+      for (const key of demo.keys) if (Array.isArray(key.allowedAccountIds)) key.allowedAccountIds = key.allowedAccountIds.filter(accountId => accountId !== id);
       syncDemoState();
       audit('account.removed', id);
     }
     return {};
   }
-  if (path === '/keys' && method === 'POST') { const id = `key_demo_${Date.now()}`, secret = 'DEMO_ONLY_NOT_A_REAL_KEY_7a4e9f2b'; demo.keys.push({ id, label: data.label, secret, preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: new Date().toISOString(), lastUsedAt: null, revokedAt: null }); demo.keyCount++; audit('key.created', data.label); return { id, label: data.label, key: secret, preview: 'DEMO_O••••••9f2b', copyable: true }; }
+  if (path === '/keys' && method === 'POST') { const allowedAccountIds = demoAllowedAccountIds(data?.allowedAccountIds), id = `key_demo_${Date.now()}`, secret = 'DEMO_ONLY_NOT_A_REAL_KEY_7a4e9f2b'; demo.keys.push({ id, label: data.label, secret, preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: new Date().toISOString(), lastUsedAt: null, revokedAt: null, allowedAccountIds }); demo.keyCount++; audit('key.created', data.label); return { id, label: data.label, key: secret, preview: 'DEMO_O••••••9f2b', copyable: true, allowedAccountIds: clone(allowedAccountIds) }; }
   const keyReveal = /^\/keys\/([^/]+)\/reveal$/.exec(path);
   if (keyReveal && method === 'POST') { const id = decodeURIComponent(keyReveal[1]), key = demo.keys.find(k => k.id === id && !k.revokedAt); if (!key) throw { code: 'KEY_NOT_FOUND', status: 404 }; if (!key.secret) throw { code: 'KEY_SECRET_UNAVAILABLE', status: 409 }; audit('key.revealed', key.label); return { id: key.id, label: key.label, key: key.secret }; }
+  if (path.startsWith('/keys/') && method === 'PATCH') {
+    const id = decodeURIComponent(path.slice('/keys/'.length)), key = demo.keys.find(k => k.id === id && !k.revokedAt);
+    if (!key) throw { code: 'KEY_NOT_FOUND', status: 404 };
+    const update = {};
+    if (Object.hasOwn(data || {}, 'label')) update.label = data.label;
+    if (Object.hasOwn(data || {}, 'allowedAccountIds')) update.allowedAccountIds = demoAllowedAccountIds(data.allowedAccountIds);
+    if (!Object.keys(update).length) throw { code: 'INVALID_KEY_UPDATE', status: 400 };
+    Object.assign(key, update); audit('key.updated', key.label);
+    const { secret: _secret, ...rest } = key; return clone(rest);
+  }
   if (path.startsWith('/keys/') && method === 'DELETE') { const id = decodeURIComponent(path.slice('/keys/'.length)); const key = demo.keys.find(k => k.id === id); if (!key) throw { code: 'KEY_NOT_FOUND', status: 404 }; key.revokedAt = new Date().toISOString(); delete key.secret; demo.keyCount--; audit('key.revoked', key.label); return {}; }
   if (path === '/prefix-cache/clear' && method === 'POST') {
     const pc = demo.prefixCache;
